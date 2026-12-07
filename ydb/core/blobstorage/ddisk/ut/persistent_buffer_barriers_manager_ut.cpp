@@ -1318,6 +1318,59 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         UNIT_ASSERT(!mgr.Uncompact(header.CompactLsns, true).has_value());
     }
 
+    // Compact writes every delta in the shortest form, so a multi-byte delta never ends in a byte
+    // without payload. Such a byte is damage: read as a zero delta it would end the list early, and a
+    // truncated erase list would replace an intact older one.
+    Y_UNIT_TEST(UncompactRejectsDeltaWithEmptyLastByte) {
+        auto mgr = MakeManager();
+        // Delta 128 is written as 0x80 0x01; with the last byte damaged to 0x00 it reads as a zero delta.
+        auto header = MakeCompactEraseHeader(100);
+        ui8* p = header.CompactLsns + sizeof(ui64);
+        p[0] = 0x05;
+        p[1] = 0x80;
+        p[2] = 0x00;
+        p[3] = 0x07;
+        UNIT_ASSERT(!mgr.Uncompact(header.CompactLsns, true).has_value());
+
+        // The same holds for a nonzero delta: 0x81 0x00 is a padded form of 1.
+        p[1] = 0x81;
+        UNIT_ASSERT(!mgr.Uncompact(header.CompactLsns, true).has_value());
+
+        // A single zero byte is the terminator Compact pads the list with.
+        p[1] = 0x00;
+        const auto lsns = mgr.Uncompact(header.CompactLsns, true);
+        UNIT_ASSERT(lsns.has_value());
+        const std::vector<ui64> expected = {100, 105};
+        UNIT_ASSERT_VALUES_EQUAL(*lsns, expected);
+    }
+
+    // A damaged erase record must not replace an intact older one, in whichever order restore finds them.
+    Y_UNIT_TEST(AddEraseKeepsOlderRecordWhenNewerIsMalformed) {
+        auto intact = MakeCompactEraseHeader(100);
+        intact.Header.Flags = TPersistentBufferHeader::IS_ERASE | TPersistentBufferHeader::IS_ERASE_COMPACT
+            | TPersistentBufferHeader::CHECKSUMS_DISABLED;
+        intact.Header.RecordLsn = 1;
+        intact.TabletId = 100;
+        intact.Generation = 1;
+        intact.CompactLsns[sizeof(ui64)] = 0x05;
+        auto damaged = intact;
+        damaged.Header.RecordLsn = 2;
+        damaged.CompactLsns[sizeof(ui64) + 1] = 0x80;
+        for (bool reverse : {false, true}) {
+            auto mgr = MakeManager();
+            if (reverse) {
+                UNIT_ASSERT(!mgr.AddErase(&damaged.Header, 0, 2));
+                UNIT_ASSERT(mgr.AddErase(&intact.Header, 0, 1));
+            } else {
+                UNIT_ASSERT(mgr.AddErase(&intact.Header, 0, 1));
+                UNIT_ASSERT(!mgr.AddErase(&damaged.Header, 0, 2));
+            }
+            UNIT_ASSERT_VALUES_EQUAL_C(mgr.GetErasesCount(100), 2, reverse);
+            UNIT_ASSERT_VALUES_EQUAL_C(mgr.Erases.at({100, 0}).HeaderLsn, 1, reverse);
+            UNIT_ASSERT_VALUES_EQUAL_C(mgr.Erases.at({100, 0}).SectorIdx, 1, reverse);
+        }
+    }
+
     Y_UNIT_TEST(UncompactAcceptsMaxLengthLeb128Delta) {
         auto mgr = MakeManager();
         auto header = MakeCompactEraseHeader(1);
