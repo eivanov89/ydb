@@ -121,8 +121,6 @@ void MD5::UpdatePart(TArrayRef<const ui8> data) {
         BufferSize += partLen;
         data = data.Slice(partLen);
         if (BufferSize == MD5_BLOCK_LENGTH) {
-            /* Buffer is full and ready for hashing */
-            md5_compress(State, Buffer);
             BufferSize = 0;
         }
     }

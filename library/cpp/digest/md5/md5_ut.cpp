@@ -25,6 +25,22 @@ Y_UNIT_TEST_SUITE(TMD5Test) {
         UNIT_ASSERT_NO_DIFF(result, TStringBuf("3ac00dd696b966fd74deee3c35a59d8f"));
     }
 
+    Y_UNIT_TEST(TestUpdateAcrossBlockBoundary) {
+        const TStringBuf message =
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        const TString expected = MD5::Calc(message);
+
+        for (const size_t split : {63, 64, 65}) {
+            MD5 md5;
+            md5.Update(message.SubStr(0, split));
+            md5.Update(message.SubStr(split));
+
+            char digest[MD5::MD5_HEX_DIGEST_LENGTH + 1];
+            UNIT_ASSERT_VALUES_EQUAL_C(TStringBuf(md5.End(digest)), expected, "Split at byte " << split);
+        }
+    }
+
     Y_UNIT_TEST(TestFile) {
         TString s = NUnitTest::RandomString(1000000, 1);
         const TString tmpFile = "tmp";
