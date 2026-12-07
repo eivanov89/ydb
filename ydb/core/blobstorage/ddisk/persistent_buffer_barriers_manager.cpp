@@ -425,6 +425,12 @@ namespace NKikimr::NDDisk {
                 delta |= payload << shift;
                 shift += 7;
                 if ((byte & 0x80) == 0) {
+                    // Compact writes the shortest form, so only a single-byte delta may end in a byte
+                    // without payload: the zero terminator. Otherwise a damaged last byte would read as
+                    // the end of the list and silently truncate it.
+                    if (payload == 0 && shift > 7) {
+                        return std::nullopt;
+                    }
                     terminated = true;
                     break;
                 }
