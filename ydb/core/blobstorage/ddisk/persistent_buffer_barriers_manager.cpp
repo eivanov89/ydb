@@ -92,15 +92,29 @@ namespace NKikimr::NDDisk {
         return PersistentBufferBarriers[barrierIdx].Header.Barriers[hpos];
     }
 
+    TPersistentBufferBarriersManager::TNewBarrierSlot TPersistentBufferBarriersManager::FindNewBarrierSlot() const {
+        // Holes in headers at or above BarriersLimit stay listed, since a later restart may raise the
+        // limit, but are skipped. Usually the last hole is usable, so searching from the back ends at once.
+        for (size_t holeIdx = PersistentBufferBarrierHoles.size(); holeIdx--; ) {
+            if (PersistentBufferBarrierHoles[holeIdx].BarrierIdx < BarriersLimit) {
+                return {ENewBarrierSlot::Hole, holeIdx};
+            }
+        }
+        // FreeBarrierPosition only refers to a slot of an existing last header; an empty table or a full
+        // last header needs a new header.
+        if (PersistentBufferBarriers.empty() || FreeBarrierPosition >= TPersistentBufferBarriers::MaxBarriersPerHeader) {
+            if (PersistentBufferBarriers.size() < BarriersLimit) {
+                return {ENewBarrierSlot::NewHeader};
+            }
+        } else if (PersistentBufferBarriers.size() - 1 < BarriersLimit) {
+            return {ENewBarrierSlot::FreeTail};
+        }
+        return {};
+    }
+
     bool TPersistentBufferBarriersManager::CanMoveBarrier(ui64 tabletId, ui8 directBlockGroupIndex) {
-        const TTabletKey key{tabletId, directBlockGroupIndex};
-        // Mirrors MoveBarrier: FreeBarrierPosition only refers to a slot of an existing last header; an
-        // empty table needs a new header, which must stay below BarriersLimit like every header restore
-        // accepts without a checksum.
-        return !PersistentBufferBarrierHoles.empty()
-            || PersistentBufferBarriersLocation.find(key) != PersistentBufferBarriersLocation.end()
-            || (!PersistentBufferBarriers.empty() && FreeBarrierPosition < TPersistentBufferBarriers::MaxBarriersPerHeader)
-            || PersistentBufferBarriers.size() < BarriersLimit;
+        // A key that has a barrier moves it within its own slot; the limit only gates new registrations.
+        return HasBarrier(tabletId, directBlockGroupIndex) || FindNewBarrierSlot().Kind != ENewBarrierSlot::None;
     }
 
     std::map<std::pair<ui64, ui8>, ui64> TPersistentBufferBarriersManager::GetBarriers() const {
@@ -122,22 +136,23 @@ namespace NKikimr::NDDisk {
         ui32 barrierIdx = 0;
         ui32 pos = 0;
         if (it == PersistentBufferBarriersLocation.end()) {
-            if (!PersistentBufferBarrierHoles.empty()) {
-                barrierIdx = PersistentBufferBarrierHoles.back().BarrierIdx;
-                pos = PersistentBufferBarrierHoles.back().Position;
-                PersistentBufferBarrierHoles.pop_back();
-                PersistentBufferBarriersLocation[key] = {barrierIdx, pos};
+            const TNewBarrierSlot slot = FindNewBarrierSlot();
+            // Callers check CanMoveBarrier first, which approves a new key only when such a slot exists.
+            Y_ABORT_UNLESS(slot.Kind != ENewBarrierSlot::None, "no slot for a new barrier below BarriersLimit");
+            if (slot.Kind == ENewBarrierSlot::Hole) {
+                barrierIdx = PersistentBufferBarrierHoles[slot.HoleIdx].BarrierIdx;
+                pos = PersistentBufferBarrierHoles[slot.HoleIdx].Position;
+                PersistentBufferBarrierHoles.erase(PersistentBufferBarrierHoles.begin() + slot.HoleIdx);
             } else {
-                if (FreeBarrierPosition >= TPersistentBufferBarriers::MaxBarriersPerHeader || PersistentBufferBarriers.empty()) {
+                if (slot.Kind == ENewBarrierSlot::NewHeader) {
                     FreeBarrierPosition = 0;
-
                     PersistentBufferBarriers.push_back(MakeEmptyBarrierEntry(PersistentBufferBarriers.size()));
                 }
                 barrierIdx = PersistentBufferBarriers.size() - 1;
                 pos = FreeBarrierPosition;
-                PersistentBufferBarriersLocation[key] = {barrierIdx, pos};
                 FreeBarrierPosition++;
             }
+            PersistentBufferBarriersLocation[key] = {barrierIdx, pos};
         } else {
             barrierIdx = it->second.BarrierIdx;
             pos = it->second.Position;
@@ -275,13 +290,16 @@ namespace NKikimr::NDDisk {
             return false;
         }
         // RecordIdx is read from disk and, in a header without a checksum, is not verified by anything
-        // else: it must not be used to grow the table beyond the number of slots the format allows. A
-        // header without CHECKSUMS_DISABLED had its checksum verified by the caller and is trusted.
-        if ((header->Flags & TPersistentBufferHeader::CHECKSUMS_DISABLED) && header->RecordIdx >= BarriersLimit) {
+        // else: it must not be used to grow the table beyond the format bound. The bound is a constant, so
+        // whether a header is restored never depends on settings (MaxBarriersLimit, EnableChecksums) that
+        // may change across restarts. A header without CHECKSUMS_DISABLED had its checksum verified by the
+        // caller and is trusted.
+        if ((header->Flags & TPersistentBufferHeader::CHECKSUMS_DISABLED)
+                && header->RecordIdx >= TPersistentBufferBarriers::MaxHeadersWithoutChecksum) {
             YDB_LOG_ERROR("TPersistentBufferBarriersManager::AddBarrier barrier header with invalid RecordIdx is skipped",
                 {"marker", "BSDD46"},
                 {"recordIdx", header->RecordIdx},
-                {"barriersLimit", BarriersLimit},
+                {"maxHeadersWithoutChecksum", TPersistentBufferBarriers::MaxHeadersWithoutChecksum},
                 {"chunkIdx", chunkIdx},
                 {"sectorIdx", sectorIdx});
             return true;

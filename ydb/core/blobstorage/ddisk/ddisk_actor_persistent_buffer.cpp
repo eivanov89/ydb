@@ -698,8 +698,9 @@ namespace NKikimr::NDDisk {
                     continue;
                 }
                 // Only an unchecked header can carry a damaged RecordIdx; a header whose checksum matched is
-                // trusted. AddBarrier keeps an unchecked one only below the configured MaxBarriersLimit, so
-                // lowering the limit while checksums are disabled drops barrier headers written above it.
+                // trusted. AddBarrier bounds an unchecked one by the format constant
+                // TPersistentBufferBarriers::MaxHeadersWithoutChecksum: the configured MaxBarriersLimit takes no
+                // part in restore, so changing it across restarts neither drops nor revives a registration.
                 if (PersistentBufferBarriersManager.AddBarrier(header, chunkIdx, sectorIdx)) {
                     continue;
                 }
@@ -2219,6 +2220,19 @@ namespace NKikimr::NDDisk {
         inflightRecord->second.Erases[cookie] = erases;
         auto headerData = TRcBuf::UninitializedPageAligned(SectorSize);
         barrier.Header.Header.Checksum = 0;
+        // Every barrier header written here must be accepted by restore under any MaxBarriersLimit and
+        // EnableChecksums of the next start. Restore accepts a header without a checksum only below
+        // MaxHeadersWithoutChecksum, so a header at or above it gets a checksum even while checksums are
+        // disabled. A header with CHECKSUMS_DISABLED is restored as unchecked and its nonzero checksum would
+        // be a mismatch, so the flag, which the in-memory copy keeps from an unchecked header found by
+        // restore, is cleared whenever a checksum is written.
+        const bool withChecksum = PersistentBufferFormat.EnableChecksums
+            || barrier.Header.Header.RecordIdx >= TPersistentBufferBarriers::MaxHeadersWithoutChecksum;
+        if (withChecksum) {
+            barrier.Header.Header.Flags &= ~ui64(TPersistentBufferHeader::CHECKSUMS_DISABLED);
+        } else {
+            barrier.Header.Header.Flags |= TPersistentBufferHeader::CHECKSUMS_DISABLED;
+        }
         // The full fixed-size Barriers[] array is always meaningful (entries are addressed by
         // slot position, not by a running "used count"), so only the trailing padding after
         // sizeof(TPersistentBufferBarriers) - left over from MaxBarriersPerHeader's integer
@@ -2228,11 +2242,9 @@ namespace NKikimr::NDDisk {
         memset(headerData.GetDataMut() + sizeof(TPersistentBufferBarriers), 0, SectorSize - sizeof(TPersistentBufferBarriers));
         TRope headerRope(std::move(headerData));
 
-        if (PersistentBufferFormat.EnableChecksums) {
+        if (withChecksum) {
             ((TPersistentBufferHeader*)headerRope.Begin().ContiguousDataMut())->Checksum =
                 CalculateChecksum(headerRope.Begin(), sizeof(TPersistentBufferBarriers));
-        } else {
-            ((TPersistentBufferHeader*)headerRope.Begin().ContiguousDataMut())->Flags |= TPersistentBufferHeader::CHECKSUMS_DISABLED;
         }
 
         inflightRecord->second.OccupiedSectors.emplace_back(TPersistentBufferSectorInfo{barrier.ChunkIdx, barrier.SectorIdx, 0, 0, 0});

@@ -74,8 +74,10 @@ namespace NKikimr::NDDisk {
         ui32 NodeId = 0;
         ui32 PDiskId = 0;
         ui32 SlotId = 0;
-        // MaxBarriersLimit of this buffer. Zero until Initialize, so a manager that was never initialized
-        // refuses every new registration.
+        // MaxBarriersLimit of this buffer. It only gates new registrations: a new key takes a slot only in
+        // a header whose index is below it, while restore does not use it, since it may change across
+        // restarts. Zero until Initialize, so a manager that was never initialized refuses every new
+        // registration.
         ui32 BarriersLimit = 0;
 
         std::unordered_map<TTabletKey, TErase> Erases;
@@ -89,6 +91,8 @@ namespace NKikimr::NDDisk {
         void Initialize(ui64 uniqueId, ui32 nodeId, ui32 pdiskId, ui32 slotId, ui32 barriersLimit);
         // An empty barrier table entry that has no sector on disk yet (ChunkIdx/SectorIdx are Max<ui32>()).
         TEraseBarrier MakeEmptyBarrierEntry(ui32 barrierIdx) const;
+        // True when the key has a barrier, which can always be moved, or a new registration has a slot in
+        // a header below BarriersLimit. MoveBarrier of a new key requires it.
         bool CanMoveBarrier(ui64 tabletId, ui8 directBlockGroupIndex = 0);
         bool HasBarrier(ui64 tabletId, ui8 directBlockGroupIndex = 0) const;
         TPersistentBufferBarrierRecord GetBarrier(ui64 tabletId, ui8 directBlockGroupIndex = 0) const;
@@ -101,8 +105,8 @@ namespace NKikimr::NDDisk {
         std::tuple<ui32, ui32, TEraseBarrier&> RemoveBarrier(ui64 tabletId, const TPersistentBufferSectorInfo& newSector, ui8 directBlockGroupIndex = 0);
         void RestoreBarriers(std::map<TPersistentBufferId, TPersistentBuffer> &persistentBuffers, TPersistentBufferSpaceAllocator& allocator);
         // Returns true when the header is a barrier header (it was either registered or, if it has no
-        // checksum and its RecordIdx is not below BarriersLimit or its RecordLsn is zero, rejected as
-        // corrupted); false when it is not a barrier header.
+        // checksum and its RecordIdx is not below TPersistentBufferBarriers::MaxHeadersWithoutChecksum or
+        // its RecordLsn is zero, rejected as corrupted); false when it is not a barrier header.
         bool AddBarrier(const TPersistentBufferHeader* header, ui32 chunkIdx, ui32 sectorIdx);
 
         bool Compact(std::vector<ui64>& oldLsns, std::vector<ui64>& newLsns, TPersistentBufferFastErases& header);
@@ -113,5 +117,24 @@ namespace NKikimr::NDDisk {
         std::optional<TFastErase> Erase(ui64 tabletId, ui32 generation, std::vector<ui64>& lsns, TPersistentBufferSpaceAllocator& allocator, ui8 directBlockGroupIndex = 0);
         bool AddErase(const TPersistentBufferHeader* header, ui32 chunkIdx, ui32 sectorIdx);
         void RestoreErases(std::map<TPersistentBufferId, TPersistentBuffer> &persistentBuffers, TPersistentBufferSpaceAllocator& allocator);
+
+    private:
+        enum class ENewBarrierSlot {
+            None,
+            Hole,
+            FreeTail,
+            NewHeader,
+        };
+
+        struct TNewBarrierSlot {
+            ENewBarrierSlot Kind = ENewBarrierSlot::None;
+            // Index in PersistentBufferBarrierHoles when Kind is Hole.
+            size_t HoleIdx = 0;
+        };
+
+        // The slot a new key takes: a hole, the free tail of the last header or a new header, always in a
+        // header whose index is below BarriersLimit. CanMoveBarrier and MoveBarrier share it, so a new key
+        // is placed exactly where CanMoveBarrier found room.
+        TNewBarrierSlot FindNewBarrierSlot() const;
     };
 }
