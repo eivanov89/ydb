@@ -75,9 +75,8 @@ namespace NKikimr::NDDisk {
         ui32 PDiskId = 0;
         ui32 SlotId = 0;
         // MaxBarriersLimit of this buffer. It only gates new registrations: a new key takes a slot only in
-        // a header whose index is below it, while restore does not use it, since it may change across
-        // restarts. Zero until Initialize, so a manager that was never initialized refuses every new
-        // registration.
+        // a header whose index is below it. Zero until Initialize, so a manager that was never initialized
+        // refuses every new registration.
         ui32 BarriersLimit = 0;
 
         std::unordered_map<TTabletKey, TErase> Erases;
@@ -104,9 +103,8 @@ namespace NKikimr::NDDisk {
         // releasing the old sector. Keep the header (even if empty) to supersede older copies.
         std::tuple<ui32, ui32, TEraseBarrier&> RemoveBarrier(ui64 tabletId, const TPersistentBufferSectorInfo& newSector, ui8 directBlockGroupIndex = 0);
         void RestoreBarriers(std::map<TPersistentBufferId, TPersistentBuffer> &persistentBuffers, TPersistentBufferSpaceAllocator& allocator);
-        // Returns true when the header is a barrier header (it was either registered or, if it has no
-        // checksum and its RecordIdx is not below TPersistentBufferBarriers::MaxHeadersWithoutChecksum or
-        // its RecordLsn is zero, rejected as corrupted); false when it is not a barrier header.
+        // Returns true when the header is a barrier header, whether it was registered or rejected as
+        // corrupted; false when it is not a barrier header.
         bool AddBarrier(const TPersistentBufferHeader* header, ui32 chunkIdx, ui32 sectorIdx);
 
         bool Compact(std::vector<ui64>& oldLsns, std::vector<ui64>& newLsns, TPersistentBufferFastErases& header);
@@ -126,15 +124,12 @@ namespace NKikimr::NDDisk {
             NewHeader,
         };
 
-        struct TNewBarrierSlot {
-            ENewBarrierSlot Kind = ENewBarrierSlot::None;
-            // Index in PersistentBufferBarrierHoles when Kind is Hole.
-            size_t HoleIdx = 0;
-        };
+        // Lists a free slot for new registrations, unless its header is at or above BarriersLimit.
+        void AddBarrierHole(TBarrierLocation location);
 
         // The slot a new key takes: a hole, the free tail of the last header or a new header, always in a
         // header whose index is below BarriersLimit. CanMoveBarrier and MoveBarrier share it, so a new key
         // is placed exactly where CanMoveBarrier found room.
-        TNewBarrierSlot FindNewBarrierSlot() const;
+        ENewBarrierSlot FindNewBarrierSlot() const;
     };
 }

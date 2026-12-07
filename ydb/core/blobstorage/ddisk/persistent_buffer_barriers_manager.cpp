@@ -92,29 +92,33 @@ namespace NKikimr::NDDisk {
         return PersistentBufferBarriers[barrierIdx].Header.Barriers[hpos];
     }
 
-    TPersistentBufferBarriersManager::TNewBarrierSlot TPersistentBufferBarriersManager::FindNewBarrierSlot() const {
-        // Holes in headers at or above BarriersLimit stay listed, since a later restart may raise the
-        // limit, but are skipped. Usually the last hole is usable, so searching from the back ends at once.
-        for (size_t holeIdx = PersistentBufferBarrierHoles.size(); holeIdx--; ) {
-            if (PersistentBufferBarrierHoles[holeIdx].BarrierIdx < BarriersLimit) {
-                return {ENewBarrierSlot::Hole, holeIdx};
-            }
+    void TPersistentBufferBarriersManager::AddBarrierHole(TBarrierLocation location) {
+        // A new registration can not take a slot in a header at or above BarriersLimit, so such a hole is
+        // not listed. Every restore rebuilds the list under the limit of that start.
+        if (location.BarrierIdx < BarriersLimit) {
+            PersistentBufferBarrierHoles.push_back(location);
+        }
+    }
+
+    TPersistentBufferBarriersManager::ENewBarrierSlot TPersistentBufferBarriersManager::FindNewBarrierSlot() const {
+        if (!PersistentBufferBarrierHoles.empty()) {
+            return ENewBarrierSlot::Hole;
         }
         // FreeBarrierPosition only refers to a slot of an existing last header; an empty table or a full
         // last header needs a new header.
         if (PersistentBufferBarriers.empty() || FreeBarrierPosition >= TPersistentBufferBarriers::MaxBarriersPerHeader) {
             if (PersistentBufferBarriers.size() < BarriersLimit) {
-                return {ENewBarrierSlot::NewHeader};
+                return ENewBarrierSlot::NewHeader;
             }
         } else if (PersistentBufferBarriers.size() - 1 < BarriersLimit) {
-            return {ENewBarrierSlot::FreeTail};
+            return ENewBarrierSlot::FreeTail;
         }
-        return {};
+        return ENewBarrierSlot::None;
     }
 
     bool TPersistentBufferBarriersManager::CanMoveBarrier(ui64 tabletId, ui8 directBlockGroupIndex) {
         // A key that has a barrier moves it within its own slot; the limit only gates new registrations.
-        return HasBarrier(tabletId, directBlockGroupIndex) || FindNewBarrierSlot().Kind != ENewBarrierSlot::None;
+        return HasBarrier(tabletId, directBlockGroupIndex) || FindNewBarrierSlot() != ENewBarrierSlot::None;
     }
 
     std::map<std::pair<ui64, ui8>, ui64> TPersistentBufferBarriersManager::GetBarriers() const {
@@ -136,15 +140,15 @@ namespace NKikimr::NDDisk {
         ui32 barrierIdx = 0;
         ui32 pos = 0;
         if (it == PersistentBufferBarriersLocation.end()) {
-            const TNewBarrierSlot slot = FindNewBarrierSlot();
+            const ENewBarrierSlot slot = FindNewBarrierSlot();
             // Callers check CanMoveBarrier first, which approves a new key only when such a slot exists.
-            Y_ABORT_UNLESS(slot.Kind != ENewBarrierSlot::None, "no slot for a new barrier below BarriersLimit");
-            if (slot.Kind == ENewBarrierSlot::Hole) {
-                barrierIdx = PersistentBufferBarrierHoles[slot.HoleIdx].BarrierIdx;
-                pos = PersistentBufferBarrierHoles[slot.HoleIdx].Position;
-                PersistentBufferBarrierHoles.erase(PersistentBufferBarrierHoles.begin() + slot.HoleIdx);
+            Y_ABORT_UNLESS(slot != ENewBarrierSlot::None, "no slot for a new barrier below BarriersLimit");
+            if (slot == ENewBarrierSlot::Hole) {
+                barrierIdx = PersistentBufferBarrierHoles.back().BarrierIdx;
+                pos = PersistentBufferBarrierHoles.back().Position;
+                PersistentBufferBarrierHoles.pop_back();
             } else {
-                if (slot.Kind == ENewBarrierSlot::NewHeader) {
+                if (slot == ENewBarrierSlot::NewHeader) {
                     FreeBarrierPosition = 0;
                     PersistentBufferBarriers.push_back(MakeEmptyBarrierEntry(PersistentBufferBarriers.size()));
                 }
@@ -202,7 +206,7 @@ namespace NKikimr::NDDisk {
         barrier.SectorIdx = newSector.SectorIdx;
         barrier.Header.Barriers[location.Position] = {};
         ++barrier.Header.Header.RecordLsn;
-        PersistentBufferBarrierHoles.push_back(location);
+        AddBarrierHole(location);
         PersistentBufferBarriersLocation.erase(it);
         return {oldChunkIdx, oldSectorIdx, barrier};
     }
@@ -217,7 +221,7 @@ namespace NKikimr::NDDisk {
                 // A placeholder below an accepted RecordIdx has no header on disk yet: all its slots are
                 // free for new registrations, which write the header (and give it a sector) on first use.
                 for (ui32 position = TPersistentBufferBarriers::MaxBarriersPerHeader; position--; ) {
-                    PersistentBufferBarrierHoles.push_back({pos, position});
+                    AddBarrierHole({pos, position});
                 }
             }
             ui32 endPosition = TPersistentBufferBarriers::MaxBarriersPerHeader;
@@ -227,7 +231,7 @@ namespace NKikimr::NDDisk {
             for (FreeBarrierPosition = 0; FreeBarrierPosition < endPosition; FreeBarrierPosition++) {
                 auto& barrier = b.Header.Barriers[FreeBarrierPosition];
                 if (!barrier.TabletId) {
-                    PersistentBufferBarrierHoles.push_back({pos, FreeBarrierPosition});
+                    AddBarrierHole({pos, FreeBarrierPosition});
                     continue;
                 }
                 const TTabletKey key{barrier.TabletId, barrier.DirectBlockGroupIndex};
@@ -275,10 +279,10 @@ namespace NKikimr::NDDisk {
                         {"oldBarrier.Lsn", oldBarrier.Lsn});
                     if (barrier.Generation > oldBarrier.Generation
                         || (barrier.Generation == oldBarrier.Generation && barrier.Lsn > oldBarrier.Lsn)) {
-                        PersistentBufferBarrierHoles.push_back(locationIt->second);
+                        AddBarrierHole(locationIt->second);
                         locationIt->second = {pos, FreeBarrierPosition};
                     } else {
-                        PersistentBufferBarrierHoles.push_back({pos, FreeBarrierPosition});
+                        AddBarrierHole({pos, FreeBarrierPosition});
                     }
                 }
             }

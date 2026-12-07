@@ -684,10 +684,16 @@ namespace NKikimr::NDDisk {
                 if (checksumsDisabled) {
                     NextPersistentBufferHeaderUniqueId = Max(NextPersistentBufferHeaderUniqueId, header->HeaderUniqueId + 1);
                 }
+                if (PersistentBufferBarriersManager.AddBarrier(header, chunkIdx, sectorIdx)) {
+                    continue;
+                }
+                if (header->Flags & TPersistentBufferHeader::IS_ERASE) {
+                    PersistentBufferBarriersManager.AddErase(header, chunkIdx, sectorIdx);
+                    continue;
+                }
                 // Batch layout fields are read from disk and are not covered by anything when checksums
                 // are disabled: do not trust them before they are known to fit the sector.
-                if (!(header->Flags & (TPersistentBufferHeader::IS_BARRIER | TPersistentBufferHeader::IS_ERASE))
-                        && !IsPersistentBufferBatchLayoutValid(*header, SectorSize)) {
+                if (!IsPersistentBufferBatchLayoutValid(*header, SectorSize)) {
                     YDB_LOG_ERROR_COMP(NKikimrServices::BS_PERSISTENT_BUFFER, "TDDiskActor::StartRestorePersistentBuffer header with invalid batch layout is skipped",
                         {"marker", "BSPB"},
                         {"PBufferId", SelfId()},
@@ -695,17 +701,6 @@ namespace NKikimr::NDDisk {
                         {"sectorIdx", sectorIdx},
                         {"batchSize", header->BatchSize},
                         {"checksumsDisabled", checksumsDisabled});
-                    continue;
-                }
-                // Only an unchecked header can carry a damaged RecordIdx; a header whose checksum matched is
-                // trusted. AddBarrier bounds an unchecked one by the format constant
-                // TPersistentBufferBarriers::MaxHeadersWithoutChecksum: the configured MaxBarriersLimit takes no
-                // part in restore, so changing it across restarts neither drops nor revives a registration.
-                if (PersistentBufferBarriersManager.AddBarrier(header, chunkIdx, sectorIdx)) {
-                    continue;
-                }
-                if (header->Flags & TPersistentBufferHeader::IS_ERASE) {
-                    PersistentBufferBarriersManager.AddErase(header, chunkIdx, sectorIdx);
                     continue;
                 }
                 auto& pbh = PersistentBufferHeaders[{chunkIdx, sectorIdx}];
