@@ -1167,6 +1167,8 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         UNIT_ASSERT_VALUES_EQUAL(oldChunkIdx, 0);
         UNIT_ASSERT_VALUES_EQUAL(oldSectorIdx, 2);
         UNIT_ASSERT(!mgr.HasBarrier(200));
+        // The slot freed in header 1 is at the limit, so it is not offered to a new registration.
+        UNIT_ASSERT(!mgr.CanMoveBarrier(300));
         UNIT_ASSERT_VALUES_EQUAL(replacement.Header.Header.RecordIdx, 1);
         UNIT_ASSERT_GT(replacement.Header.Header.RecordLsn, header1.Header.RecordLsn);
         // As written while checksums are disabled.
@@ -1403,6 +1405,31 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         UNIT_ASSERT_VALUES_EQUAL(moved.SectorIdx, 0);
         UNIT_ASSERT_VALUES_EQUAL(mgr.GetBarrier(newTabletId).Lsn, 1);
         UNIT_ASSERT_VALUES_EQUAL(mgr.FreeBarrierPosition, TPersistentBufferBarriers::MaxBarriersPerHeader);
+    }
+
+    // Empty entries below a restored RecordIdx offer their slots to new registrations only when their
+    // own index is below the limit.
+    Y_UNIT_TEST(RestoreBarriersOffersEmptySlotsOnlyBelowLimit) {
+        auto mgr = MakeManager(/*barriersLimit=*/2);
+        auto header = MakeBarrierHeader(/*recordIdx=*/5, /*recordLsn=*/1, /*checksumsDisabled=*/true);
+        for (ui32 i = 0; i < TPersistentBufferBarriers::MaxBarriersPerHeader; ++i) {
+            header.Barriers[i] = {100 + i, 1, 5, 0};
+        }
+        UNIT_ASSERT(mgr.AddBarrier(&header.Header, 0, 1));
+        auto alloc = MakeAllocator();
+        std::map<TPersistentBufferId, TPersistentBuffer> buffers;
+        mgr.RestoreBarriers(buffers, alloc);
+        UNIT_ASSERT_VALUES_EQUAL(mgr.PersistentBufferBarriers.size(), 6);
+        // Entries 0-4 are empty, but only 0 and 1 are below the limit.
+        UNIT_ASSERT_VALUES_EQUAL(mgr.PersistentBufferBarrierHoles.size(), 2 * TPersistentBufferBarriers::MaxBarriersPerHeader);
+        for (const auto& hole : mgr.PersistentBufferBarrierHoles) {
+            UNIT_ASSERT_LT(hole.BarrierIdx, 2u);
+        }
+
+        constexpr ui64 newTabletId = 100000;
+        UNIT_ASSERT(mgr.CanMoveBarrier(newTabletId));
+        mgr.MoveBarrier(newTabletId, 1, 1, MakeSector(0, 2));
+        UNIT_ASSERT_LT(mgr.PersistentBufferBarriersLocation.at({newTabletId, 0}).BarrierIdx, 2u);
     }
 
     Y_UNIT_TEST(BatchLayoutValidation) {
