@@ -52,11 +52,12 @@ namespace NKikimr::NDDisk {
         }
     }
 
-    void TPersistentBufferBarriersManager::Initialize(ui64 uniqueId, ui32 nodeId, ui32 pdiskId, ui32 slotId) {
+    void TPersistentBufferBarriersManager::Initialize(ui64 uniqueId, ui32 nodeId, ui32 pdiskId, ui32 slotId, ui32 barriersLimit) {
         PersistentBufferUniqueId = uniqueId;
         NodeId = nodeId;
         PDiskId = pdiskId;
         SlotId = slotId;
+        BarriersLimit = barriersLimit;
     }
 
     TEraseBarrier TPersistentBufferBarriersManager::MakeEmptyBarrierEntry(ui32 barrierIdx) const {
@@ -91,15 +92,15 @@ namespace NKikimr::NDDisk {
         return PersistentBufferBarriers[barrierIdx].Header.Barriers[hpos];
     }
 
-    bool TPersistentBufferBarriersManager::CanMoveBarrier(ui64 tabletId, ui32 barriersLimit, ui8 directBlockGroupIndex) {
+    bool TPersistentBufferBarriersManager::CanMoveBarrier(ui64 tabletId, ui8 directBlockGroupIndex) {
         const TTabletKey key{tabletId, directBlockGroupIndex};
         // Mirrors MoveBarrier: FreeBarrierPosition only refers to a slot of an existing last header; an
-        // empty table needs a new header, which must stay below barriersLimit like every header restore
+        // empty table needs a new header, which must stay below BarriersLimit like every header restore
         // accepts without a checksum.
         return !PersistentBufferBarrierHoles.empty()
             || PersistentBufferBarriersLocation.find(key) != PersistentBufferBarriersLocation.end()
             || (!PersistentBufferBarriers.empty() && FreeBarrierPosition < TPersistentBufferBarriers::MaxBarriersPerHeader)
-            || PersistentBufferBarriers.size() < barriersLimit;
+            || PersistentBufferBarriers.size() < BarriersLimit;
     }
 
     std::map<std::pair<ui64, ui8>, ui64> TPersistentBufferBarriersManager::GetBarriers() const {
@@ -269,17 +270,18 @@ namespace NKikimr::NDDisk {
         }
     }
 
-    bool TPersistentBufferBarriersManager::AddBarrier(const TPersistentBufferHeader* header, ui32 chunkIdx, ui32 sectorIdx, ui32 barriersLimit) {
+    bool TPersistentBufferBarriersManager::AddBarrier(const TPersistentBufferHeader* header, ui32 chunkIdx, ui32 sectorIdx) {
         if ((header->Flags & TPersistentBufferHeader::IS_BARRIER) == 0) {
             return false;
         }
-        // RecordIdx is read from disk and, with checksums disabled, is not verified by anything else:
-        // it must not be used to grow the table beyond the number of slots the format allows.
-        if (header->RecordIdx >= barriersLimit) {
+        // RecordIdx is read from disk and, in a header without a checksum, is not verified by anything
+        // else: it must not be used to grow the table beyond the number of slots the format allows. A
+        // header without CHECKSUMS_DISABLED had its checksum verified by the caller and is trusted.
+        if ((header->Flags & TPersistentBufferHeader::CHECKSUMS_DISABLED) && header->RecordIdx >= BarriersLimit) {
             YDB_LOG_ERROR("TPersistentBufferBarriersManager::AddBarrier barrier header with invalid RecordIdx is skipped",
                 {"marker", "BSDD46"},
                 {"recordIdx", header->RecordIdx},
-                {"barriersLimit", barriersLimit},
+                {"barriersLimit", BarriersLimit},
                 {"chunkIdx", chunkIdx},
                 {"sectorIdx", sectorIdx});
             return true;

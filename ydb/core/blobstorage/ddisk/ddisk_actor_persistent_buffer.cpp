@@ -111,7 +111,8 @@ namespace NKikimr::NDDisk {
         Y_ABORT_UNLESS(ChunkSize % SectorSize == 0);
         SectorInChunk = ChunkSize / SectorSize;
         PersistentBufferSpaceAllocator = TPersistentBufferSpaceAllocator(SectorInChunk);
-        PersistentBufferBarriersManager.Initialize(PersistentBufferUniqueId, BaseInfo.PDiskActorID.NodeId(), BaseInfo.PDiskId, BaseInfo.VDiskSlotId);
+        PersistentBufferBarriersManager.Initialize(PersistentBufferUniqueId, BaseInfo.PDiskActorID.NodeId(), BaseInfo.PDiskId,
+            BaseInfo.VDiskSlotId, PersistentBufferFormat.MaxBarriersLimit);
     }
 
     void TDDiskActor::CollectPbStatsSnapshot() {
@@ -697,10 +698,9 @@ namespace NKikimr::NDDisk {
                     continue;
                 }
                 // Only an unchecked header can carry a damaged RecordIdx; a header whose checksum matched is
-                // trusted. An unchecked one must be below the configured MaxBarriersLimit, so lowering the
-                // limit while checksums are disabled drops barrier headers written above the new limit.
-                const ui32 barriersLimit = checksumsDisabled ? PersistentBufferFormat.MaxBarriersLimit : Max<ui32>();
-                if (PersistentBufferBarriersManager.AddBarrier(header, chunkIdx, sectorIdx, barriersLimit)) {
+                // trusted. AddBarrier keeps an unchecked one only below the configured MaxBarriersLimit, so
+                // lowering the limit while checksums are disabled drops barrier headers written above it.
+                if (PersistentBufferBarriersManager.AddBarrier(header, chunkIdx, sectorIdx)) {
                     continue;
                 }
                 if (header->Flags & TPersistentBufferHeader::IS_ERASE) {
@@ -2071,7 +2071,7 @@ namespace NKikimr::NDDisk {
             return;
         }
         if (PersistentBufferSpaceAllocator.GetFreeSpace() < 2
-                || !PersistentBufferBarriersManager.CanMoveBarrier(key.TabletId, PersistentBufferFormat.MaxBarriersLimit, key.DirectBlockGroupIndex)) {
+                || !PersistentBufferBarriersManager.CanMoveBarrier(key.TabletId, key.DirectBlockGroupIndex)) {
             SendReply(*ev, std::make_unique<TEvRegisterPersistentBufferResult>(TStatus::OVERFILL, "no space for registration barrier"));
             return;
         }
@@ -2585,7 +2585,7 @@ namespace NKikimr::NDDisk {
                 NKikimrBlobStorage::NDDisk::TReplyStatus::OVERFILL, "not enough free space to move barrier"));
             return;
         }
-        if (!PersistentBufferBarriersManager.CanMoveBarrier(creds.TabletId, PersistentBufferFormat.MaxBarriersLimit, static_cast<ui8>(creds.DirectBlockGroupIndex))) {
+        if (!PersistentBufferBarriersManager.CanMoveBarrier(creds.TabletId, static_cast<ui8>(creds.DirectBlockGroupIndex))) {
             SendReply(*ev, std::make_unique<TEvErasePersistentBufferResult>(
                 NKikimrBlobStorage::NDDisk::TReplyStatus::OVERFILL, "barrier can not be moved"));
             return;
