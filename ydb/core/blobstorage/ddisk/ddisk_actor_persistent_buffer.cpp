@@ -641,6 +641,14 @@ namespace NKikimr::NDDisk {
         return true;
     }
 
+    ui64 TDDiskActor::AllocatePersistentBufferHeaderUniqueId() {
+        if (reinterpret_cast<const ui8*>(&NextPersistentBufferHeaderUniqueId)[0]
+                == TPersistentBufferHeader::PersistentBufferHeaderSignature[0]) {
+            ++NextPersistentBufferHeaderUniqueId;
+        }
+        return NextPersistentBufferHeaderUniqueId++;
+    }
+
     void TDDiskActor::DropUncheckedPersistentBufferRecordsWithSharedSectors() {
         // A record that passed validation names only data sectors of owned chunks.
         const auto dataSectorInfo = [this](const TPersistentBufferSectorInfo& sector) -> TPersistentBufferDataSectorInfo& {
@@ -1319,7 +1327,7 @@ namespace NKikimr::NDDisk {
         TRcBuf payloadWithHeader = ev->Get()->GetPayloadWithHeader(*instr.PayloadId);
         ui64 persistentBufferHeaderUniqueId = 0;
         if (!PersistentBufferFormat.EnableChecksums) {
-            persistentBufferHeaderUniqueId = NextPersistentBufferHeaderUniqueId++;
+            persistentBufferHeaderUniqueId = AllocatePersistentBufferHeaderUniqueId();
         }
         auto parts = SlicePersistentBuffer(creds.TabletId, creds.Generation,
             selector.VChunkIndex, lsn, selector.OffsetInBytes, selector.Size, std::move(payloadWithHeader), sectors,
@@ -1452,7 +1460,7 @@ namespace NKikimr::NDDisk {
         Counters.Interface.WritePersistentBuffer.Request(selector.Size);
         ui64 headerUniqueId = PersistentBufferFormat.EnableChecksums ? 0
             : inflight.Records.size() ? inflight.Records.back().HeaderUniqueId
-            : NextPersistentBufferHeaderUniqueId++;
+            : AllocatePersistentBufferHeaderUniqueId();
         inflight.Records.push_back({
             .Sender = ev->Sender,
             .Cookie = ev->Cookie,

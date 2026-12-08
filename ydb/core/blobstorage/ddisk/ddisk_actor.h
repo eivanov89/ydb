@@ -1440,6 +1440,10 @@ namespace NKikimr::NDDisk {
 
         ui64 PersistentBufferBatchWriteCookie = 0;
         ui64 NextPersistentBufferHeaderUniqueId = 0;
+        // The unique id of a header is stamped over the first bytes of its data sectors. A stamp that starts
+        // with the first signature byte is stored with that byte zeroed, which is also the stamp of another
+        // unique id, so an id with that first byte is skipped.
+        ui64 AllocatePersistentBufferHeaderUniqueId();
         absl::flat_hash_map<TPersistentBufferLocation, absl::flat_hash_set<TPersistentBufferRecordId>> PersistentBufferHeaders;
         absl::flat_hash_map<ui64, TPersistentBufferDiskOperationInFlight> PersistentBufferDiskOperationInflight;
 
