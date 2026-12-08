@@ -842,13 +842,13 @@ namespace NKikimr::NDDisk {
                             return true;
                         }
                         if (pair.second.ChecksumsDisabled) {
-                            ui64 headerUniqueId = dataSectorInfo.HeaderUniqueId;
+                            // A signature correction zeroes the first stamp byte on disk, so only the
+                            // expected id is masked: the stamp of another header must not match.
                             ui64 expectedId = pair.second.HeaderUniqueId;
                             if (sector.HasSignatureCorrection) {
-                                reinterpret_cast<ui8*>(&headerUniqueId)[0] = 0;
                                 reinterpret_cast<ui8*>(&expectedId)[0] = 0;
                             }
-                            if (headerUniqueId != expectedId) {
+                            if (dataSectorInfo.HeaderUniqueId != expectedId) {
                                 return true;
                             }
                         } else if (dataSectorInfo.Checksum != sector.ChecksumOrData) {
