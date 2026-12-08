@@ -4103,10 +4103,18 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         }
     };
 
-    Y_UNIT_TEST(SlotRestartDrainsOutstandingPBWriteAndRecoversBothRecords) {
+    enum class EPBWriteGate { BeforeDeviceSubmission, BeforeTerminalCallback };
+
+    static void CheckSlotRestartWithOutstandingPBWrite(EPBWriteGate gate) {
         if (!NPDisk::RequireUring()) { return; }
         using namespace NDDisk;
         using TStatus = NKikimrBlobStorage::NDDisk::TReplyStatus;
+        // The raw read belongs only to the test. Its operation and buffer outlive fixture shutdown.
+        struct TBarrierRead : NPDisk::TUringOperationBase {
+            void OnComplete(TActorSystem*) noexcept override {}
+            void OnDrop(TActorSystem*) noexcept override {}
+        } barrierRead;
+        alignas(4096) char barrierBuffer[4096];
         TRequestedPDiskRestartFixture f;
         f.Connect(f.DDiskServiceId);
         auto creds = f.Connect(f.PBService);
@@ -4157,11 +4165,25 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         Y_DEFER { f.Runtime.FilterFunction = {}; };
 
         f.Armed.store(true);
+        const bool holdIssuer = gate == EPBWriteGate::BeforeDeviceSubmission;
+        if (holdIssuer) {
+            // Hold the sole issuer in an unrelated read's callback before B is even sent.
+            // Actor dispatch stays live, so B can be accepted and the slot can enter stopping.
+            barrierRead.SetOperationType(NPDisk::TUringOperationBase::EREAD);
+            barrierRead.PrepareIov(barrierBuffer, sizeof(barrierBuffer), 0);
+            UNIT_ASSERT(f.Router->Read(&barrierRead));
+            f.FirstCallback.WaitI();
+            UNIT_ASSERT_VALUES_EQUAL(barrierRead.GetResult(), sizeof(barrierBuffer));
+        }
         write(lsnB, selB, 'B');
-        f.Runtime.Sim([&] { return !f.Admissions.load(); });
-        f.FirstCallback.WaitI();
-        UNIT_ASSERT_VALUES_EQUAL(f.Admissions.load(), 1u);
+        const ui32 expectedAdmissions = holdIssuer ? 2u : 1u;
+        f.Runtime.Sim([&] { return f.Admissions.load() < expectedAdmissions; });
+        if (!holdIssuer) {
+            f.FirstCallback.WaitI();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(f.Admissions.load(), expectedAdmissions);
         UNIT_ASSERT_VALUES_EQUAL(f.Callbacks.load(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(f.Router->GetInflight(), expectedAdmissions);
         f.RestartDDisk(); // TEvAskRestartVDisk to the real NodeWarden; keep the PDisk running.
         f.Runtime.Sim([&] { return !childPoison || !parentDrain; });
         for (const auto id : {parent, child}) {
@@ -4174,10 +4196,20 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         UNIT_ASSERT(f.Runtime.WrapInActorContext(child, [](IActor* actor) {
             UNIT_ASSERT_VALUES_EQUAL(static_cast<TDDiskActor*>(actor)->GetDirectIoInflight(), 1u);
         }));
-        Cerr << "PB slot restart: A OK, B callback held, both actors stopping, parent drained, no Gone" << Endl;
-
-        f.Armed.store(false);
-        f.ReleaseFirst.Signal();
+        if (holdIssuer) {
+            UNIT_ASSERT_VALUES_EQUAL(f.Callbacks.load(), 1u);
+            Cerr << "PB slot restart: B admitted before device submission, both actors stopping, no Gone" << Endl;
+            f.ReleaseFirst.Signal();
+            f.SecondCallback.WaitI();
+            UNIT_ASSERT_VALUES_EQUAL(f.Callbacks.load(), 2u);
+            Cerr << "PB slot restart: released issuer, B reached its terminal callback" << Endl;
+            f.Armed.store(false);
+            f.ReleaseSecond.Signal();
+        } else {
+            Cerr << "PB slot restart: A OK, B callback held, both actors stopping, parent drained, no Gone" << Endl;
+            f.Armed.store(false);
+            f.ReleaseFirst.Signal();
+        }
         // The dispatcher is idle while the native callback publishes B's part result and retires.
         NPDisk::TUringRouterTestPeer::WaitSync(*f.Router);
         UNIT_ASSERT(f.Runtime.WrapInActorContext(child, [](IActor* actor) {
@@ -4218,6 +4250,14 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         checkRead(lsnA, selA, 'A');
         checkRead(lsnB, selB, 'B');
         Cerr << "PB slot restart: original registration, both exact selectors and full payloads recovered" << Endl;
+    }
+
+    Y_UNIT_TEST(SlotRestartDrainsOutstandingPBWriteAndRecoversBothRecords) {
+        CheckSlotRestartWithOutstandingPBWrite(EPBWriteGate::BeforeTerminalCallback);
+    }
+
+    Y_UNIT_TEST(SlotRestartBeforePBDeviceSubmissionRecoversBothRecords) {
+        CheckSlotRestartWithOutstandingPBWrite(EPBWriteGate::BeforeDeviceSubmission);
     }
 
     Y_UNIT_TEST(RequestedPDiskRestartFixtureRegistersPersistentBufferWithFallback) {
