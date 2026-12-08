@@ -12423,9 +12423,18 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         // Damages the header sector of record 2 after its identity fields, which still match. Restore
         // must then skip that header and keep record 1.
         std::function<void(NDDisk::TPersistentBufferHeader&, NDDisk::TPersistentBufferLsnRecordHeader&)> Corrupt;
-        // Damages the location array of record 2. Also gets the header of record 2 and the chunk and sector
-        // index of its header sector. Restore must then drop record 2 and keep record 1.
-        std::function<void(NDDisk::TPersistentBufferHeader&, std::span<NDDisk::TPersistentBufferSectorInfo>, ui32, ui32)> CorruptLocations;
+        struct TLocationDamage {
+            // Header and location array of record 2, and where its header sector is.
+            NDDisk::TPersistentBufferHeader& Header;
+            std::span<NDDisk::TPersistentBufferSectorInfo> Locations;
+            ui32 HeaderChunkIdx;
+            ui32 HeaderSectorIdx;
+            // The intact record 1.
+            ui64 Record1HeaderUniqueId;
+            std::span<const NDDisk::TPersistentBufferSectorInfo> Record1Locations;
+        };
+        // Damages the location array of record 2. Restore must then drop record 2 and keep record 1.
+        std::function<void(const TLocationDamage&)> CorruptLocations;
         // Damages the barrier (registration) header sector.
         std::function<void(NDDisk::TPersistentBufferHeader&)> CorruptBarrier;
         // Restore must drop the registration, and with it both records.
@@ -12436,6 +12445,8 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         std::optional<ui32> RestartBarriersLimit;
         // Number of data sectors of record 2.
         ui32 DamagedRecordBlocks = 1;
+        // The damage makes record 2 claim a data sector of record 1, so restore must drop both.
+        bool ExpectBothRecordsDropped = false;
     };
 
     // Registers a tablet, writes records 1 and 2, applies the damage `check` asks for to the captured
@@ -12505,12 +12516,23 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                 sector + sizeof(NDDisk::TPersistentBufferHeader))->Size;
             UNIT_ASSERT_VALUES_EQUAL(recordSize, check.DamagedRecordBlocks * BlockSize);
             // The location array is not aligned within the sector, so it is changed through an aligned copy.
-            char* array = sector + sizeof(NDDisk::TPersistentBufferHeader) + sizeof(NDDisk::TPersistentBufferLsnRecordHeader);
+            constexpr size_t arrayOffset = sizeof(NDDisk::TPersistentBufferHeader) + sizeof(NDDisk::TPersistentBufferLsnRecordHeader);
+            char* array = sector + arrayOffset;
             std::vector<NDDisk::TPersistentBufferSectorInfo> locations(check.DamagedRecordBlocks);
             const size_t arraySize = locations.size() * sizeof(NDDisk::TPersistentBufferSectorInfo);
             memcpy(locations.data(), array, arraySize);
-            check.CorruptLocations(*reinterpret_cast<NDDisk::TPersistentBufferHeader*>(sector), locations,
-                chunkIdx, offset / BlockSize);
+            const auto [chunkIdx1, offset1] = headerLocations.at(1);
+            const char* sector1 = chunkData.at(chunkIdx1).data() + offset1;
+            std::vector<NDDisk::TPersistentBufferSectorInfo> locations1(1);
+            memcpy(locations1.data(), sector1 + arrayOffset, sizeof(NDDisk::TPersistentBufferSectorInfo));
+            check.CorruptLocations({
+                .Header = *reinterpret_cast<NDDisk::TPersistentBufferHeader*>(sector),
+                .Locations = locations,
+                .HeaderChunkIdx = chunkIdx,
+                .HeaderSectorIdx = offset / BlockSize,
+                .Record1HeaderUniqueId = reinterpret_cast<const NDDisk::TPersistentBufferHeader*>(sector1)->HeaderUniqueId,
+                .Record1Locations = locations1,
+            });
             memcpy(array, locations.data(), arraySize);
         }
         // Restore can only account for the unique id that the damage left in the header of record 2.
@@ -12550,10 +12572,14 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             ctx, disk2.PBServiceId, new NDDisk::TEvListPersistentBuffer(creds2));
         AssertStatus(list, TReplyStatus::OK);
         const bool damaged = check.Corrupt || check.CorruptLocations;
-        UNIT_ASSERT_VALUES_EQUAL(list->Get()->Record.RecordsSize(), damaged ? 1 : 2);
-        UNIT_ASSERT_VALUES_EQUAL(list->Get()->Record.GetRecords(0).GetLsn(), 1u);
-        if (!damaged) {
-            UNIT_ASSERT_VALUES_EQUAL(list->Get()->Record.GetRecords(1).GetLsn(), 2u);
+        if (check.ExpectBothRecordsDropped) {
+            UNIT_ASSERT_VALUES_EQUAL(list->Get()->Record.RecordsSize(), 0);
+        } else {
+            UNIT_ASSERT_VALUES_EQUAL(list->Get()->Record.RecordsSize(), damaged ? 1 : 2);
+            UNIT_ASSERT_VALUES_EQUAL(list->Get()->Record.GetRecords(0).GetLsn(), 1u);
+            if (!damaged) {
+                UNIT_ASSERT_VALUES_EQUAL(list->Get()->Record.GetRecords(1).GetLsn(), 2u);
+            }
         }
 
         if (damaged && check.ChecksumsDisabled) {
@@ -12846,12 +12872,11 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         ui32 pdiskId = 168;
         for (const ui32 chunk : {Max<ui32>(), 0u}) {
             CheckPersistentBufferRestore(pdiskId++, {.CorruptLocations =
-                [&](NDDisk::TPersistentBufferHeader&, std::span<NDDisk::TPersistentBufferSectorInfo> locations,
-                        ui32 headerChunkIdx, ui32) {
+                [&](const TRestoreCheck::TLocationDamage& damage) {
                     // The buffer owns PersistentBufferInitChunks consecutive chunks, one of them holds the header.
-                    UNIT_ASSERT(ui64(chunk) + PersistentBufferInitChunks <= headerChunkIdx
-                        || chunk >= ui64(headerChunkIdx) + PersistentBufferInitChunks);
-                    locations[0].ChunkIdx = chunk;
+                    UNIT_ASSERT(ui64(chunk) + PersistentBufferInitChunks <= damage.HeaderChunkIdx
+                        || chunk >= ui64(damage.HeaderChunkIdx) + PersistentBufferInitChunks);
+                    damage.Locations[0].ChunkIdx = chunk;
                 }});
         }
     }
@@ -12861,8 +12886,8 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
     Y_UNIT_TEST(PersistentBufferRestoreDropsRecordWithLocationBeyondChunk) {
         static_assert(TTestContext::ChunkSize / BlockSize <= 0xFFFF);
         CheckPersistentBufferRestore(170, {.CorruptLocations =
-            [](NDDisk::TPersistentBufferHeader&, std::span<NDDisk::TPersistentBufferSectorInfo> locations, ui32, ui32) {
-                locations[0].SectorIdx = 0xFFFF;
+            [](const TRestoreCheck::TLocationDamage& damage) {
+                damage.Locations[0].SectorIdx = 0xFFFF;
             }});
     }
 
@@ -12871,11 +12896,10 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
     // have the header sector marked occupied twice.
     Y_UNIT_TEST(PersistentBufferRestoreDropsRecordWithLocationAtHeaderSector) {
         CheckPersistentBufferRestore(171, {.CorruptLocations =
-            [](NDDisk::TPersistentBufferHeader& header, std::span<NDDisk::TPersistentBufferSectorInfo> locations,
-                    ui32 headerChunkIdx, ui32 headerSectorIdx) {
-                header.HeaderUniqueId = 0;
-                locations[0].ChunkIdx = headerChunkIdx;
-                locations[0].SectorIdx = headerSectorIdx;
+            [](const TRestoreCheck::TLocationDamage& damage) {
+                damage.Header.HeaderUniqueId = 0;
+                damage.Locations[0].ChunkIdx = damage.HeaderChunkIdx;
+                damage.Locations[0].SectorIdx = damage.HeaderSectorIdx;
             }});
     }
 
@@ -12883,10 +12907,21 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
     // id stamp, so the record must be dropped rather than have the sector marked occupied twice.
     Y_UNIT_TEST(PersistentBufferRestoreDropsRecordWithDuplicateLocation) {
         CheckPersistentBufferRestore(172, {.CorruptLocations =
-            [](NDDisk::TPersistentBufferHeader&, std::span<NDDisk::TPersistentBufferSectorInfo> locations, ui32, ui32) {
-                UNIT_ASSERT_VALUES_EQUAL(locations.size(), 2u);
-                locations[1] = locations[0];
+            [](const TRestoreCheck::TLocationDamage& damage) {
+                UNIT_ASSERT_VALUES_EQUAL(damage.Locations.size(), 2u);
+                damage.Locations[1] = damage.Locations[0];
             }, .DamagedRecordBlocks = 2});
+    }
+
+    // The same holds across records: record 2 made to claim the data sector of record 1 under the unique id
+    // of record 1 passes the stamp check. Nothing tells which of the two claims is true, so both records are
+    // dropped, and with them the buffer of the tablet that is left without records.
+    Y_UNIT_TEST(PersistentBufferRestoreDropsRecordsSharingDataSector) {
+        CheckPersistentBufferRestore(174, {.CorruptLocations =
+            [](const TRestoreCheck::TLocationDamage& damage) {
+                damage.Header.HeaderUniqueId = damage.Record1HeaderUniqueId;
+                damage.Locations[0] = damage.Record1Locations[0];
+            }, .ExpectBothRecordsDropped = true});
     }
 
     // A zeroing erase overwrites the first data sector of the record with a sector that starts with the
