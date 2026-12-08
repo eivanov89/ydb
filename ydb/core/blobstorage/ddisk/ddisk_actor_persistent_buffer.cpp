@@ -651,19 +651,19 @@ namespace NKikimr::NDDisk {
 
     void TDDiskActor::DropUncheckedPersistentBufferRecordsWithSharedSectors() {
         // A record that passed validation names only data sectors of owned chunks.
-        const auto dataSectorInfo = [this](const TPersistentBufferSectorInfo& sector) -> TPersistentBufferDataSectorInfo& {
+        const auto sectorState = [this](const TPersistentBufferSectorInfo& sector) -> EPersistentBufferSectorState& {
             const auto it = PersistentBufferDataSectorsInfo.find(static_cast<ui64>(sector.ChunkIdx));
-            Y_ABORT_UNLESS(it != PersistentBufferDataSectorsInfo.end() && sector.SectorIdx < it->second.size());
-            return it->second[sector.SectorIdx];
+            Y_ABORT_UNLESS(it != PersistentBufferDataSectorsInfo.end() && sector.SectorIdx < it->second.States.size());
+            return it->second.States[sector.SectorIdx];
         };
         for (const auto& [_, pb] : PersistentBuffers) {
             for (const auto& [__, record] : pb.Records) {
                 for (size_t i = 1; i < record.Sectors.size(); ++i) {
-                    auto& info = dataSectorInfo(record.Sectors[i]);
-                    // Two claims already make the sector shared.
-                    if (info.Claims < 2) {
-                        ++info.Claims;
-                    }
+                    auto& state = sectorState(record.Sectors[i]);
+                    // A validated record names only data sectors, so any state but Data means an earlier claim.
+                    state = state == EPersistentBufferSectorState::Data
+                        ? EPersistentBufferSectorState::Claimed
+                        : EPersistentBufferSectorState::Shared;
                 }
             }
         }
@@ -677,7 +677,7 @@ namespace NKikimr::NDDisk {
                 }
                 for (size_t i = 1; i < record.Sectors.size(); ++i) {
                     const auto& sector = record.Sectors[i];
-                    if (dataSectorInfo(sector).Claims > 1) {
+                    if (sectorState(sector) == EPersistentBufferSectorState::Shared) {
                         YDB_LOG_ERROR_COMP(NKikimrServices::BS_PERSISTENT_BUFFER, "TDDiskActor::StartRestorePersistentBuffer record without a checksum shares a data sector with another location, record is dropped",
                             {"marker", "BSPB"},
                             {"PBufferId", SelfId()},
@@ -804,8 +804,9 @@ namespace NKikimr::NDDisk {
                     }
                 }
             } else {
-                auto& dataSectorInfo = PersistentBufferDataSectorsInfo[chunkIdx][sectorIdx];
-                dataSectorInfo.IsData = true;
+                auto& chunkSectorsInfo = PersistentBufferDataSectorsInfo[chunkIdx];
+                chunkSectorsInfo.States[sectorIdx] = EPersistentBufferSectorState::Data;
+                auto& dataSectorInfo = chunkSectorsInfo.Sectors[sectorIdx];
                 dataSectorInfo.Checksum = CalculateChecksum(dataPos);
                 memcpy(&dataSectorInfo.HeaderUniqueId, dataPos.ContiguousData(), sizeof(dataSectorInfo.HeaderUniqueId));
             }
@@ -832,7 +833,7 @@ namespace NKikimr::NDDisk {
                         if (chunkIt == PersistentBufferDataSectorsInfo.end()) {
                             return true;
                         }
-                        if (locationSectorIdx >= chunkIt->second.size()) {
+                        if (locationSectorIdx >= chunkIt->second.Sectors.size()) {
                             YDB_LOG_ERROR_COMP(NKikimrServices::BS_PERSISTENT_BUFFER, "TDDiskActor::StartRestorePersistentBuffer record location beyond the chunk, record is dropped",
                                 {"marker", "BSPB"},
                                 {"PBufferId", SelfId()},
@@ -843,12 +844,12 @@ namespace NKikimr::NDDisk {
                                 {"sectorIdx", locationSectorIdx});
                             return true;
                         }
-                        const auto& dataSectorInfo = chunkIt->second[locationSectorIdx];
                         // A zeroing erase overwrites the first data sector of a record with a signature
                         // sector and leaves the record header on disk.
-                        if (!dataSectorInfo.IsData) {
+                        if (chunkIt->second.States[locationSectorIdx] == EPersistentBufferSectorState::NotData) {
                             return true;
                         }
+                        const auto& dataSectorInfo = chunkIt->second.Sectors[locationSectorIdx];
                         if (pair.second.ChecksumsDisabled) {
                             // The stamp is the unique id of the header, stored with its first byte zeroed
                             // when that byte equals the first signature byte. The signature correction of

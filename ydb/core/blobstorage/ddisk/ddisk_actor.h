@@ -1500,14 +1500,26 @@ namespace NKikimr::NDDisk {
         struct TPersistentBufferDataSectorInfo {
             ui64 Checksum = 0;
             ui64 HeaderUniqueId = 0;
-            // Restore read the sector as data: it does not start with the header signature.
-            bool IsData = false;
-            // Number of locations of live records that name the sector, counted up to two.
-            ui8 Claims = 0;
+        };
+        // What restore knows about a sector besides its checksum and stamp. It takes one byte per sector
+        // and is kept apart from TPersistentBufferDataSectorInfo, which stays 16 bytes.
+        enum class EPersistentBufferSectorState : ui8 {
+            // The sector starts with the header signature.
+            NotData,
+            // Restore read the sector as data; no location of a live record names it.
+            Data,
+            // One location of a live record names the sector.
+            Claimed,
+            // More than one location names the sector.
+            Shared,
+        };
+        struct TPersistentBufferChunkSectorsInfo {
+            std::vector<TPersistentBufferDataSectorInfo> Sectors;
+            std::vector<EPersistentBufferSectorState> States;
         };
         // During restoration every data sector is inspected once for both
         // on-disk formats; the record header flag selects the value to validate.
-        absl::flat_hash_map<ui64, std::vector<TPersistentBufferDataSectorInfo>> PersistentBufferDataSectorsInfo;
+        absl::flat_hash_map<ui64, TPersistentBufferChunkSectorsInfo> PersistentBufferDataSectorsInfo;
         absl::flat_hash_set<ui32> PersistentBufferAllocatedChunks;
         absl::flat_hash_set<ui32> PersistentBufferRestoringChunks;
 

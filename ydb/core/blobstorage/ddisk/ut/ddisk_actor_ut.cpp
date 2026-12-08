@@ -12185,7 +12185,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                     restoring = pb.PersistentBufferRestoringChunks.size();
                     for (const auto& [chunk, sectors] : pb.PersistentBufferDataSectorsInfo) {
                         Y_UNUSED(chunk);
-                        restored += std::any_of(sectors.begin(), sectors.end(), [](const auto& sector) {
+                        restored += std::any_of(sectors.Sectors.begin(), sectors.Sectors.end(), [](const auto& sector) {
                             return sector.Checksum != 0 || sector.HeaderUniqueId != 0;
                         });
                     }
