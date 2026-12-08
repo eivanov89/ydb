@@ -44,6 +44,7 @@
 #include <atomic>
 #endif
 #include <functional>
+#include <map>
 #include <optional>
 
 const bool STRAND_PDISK = true;
@@ -4101,6 +4102,123 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             UNIT_ASSERT_VALUES_EQUAL(permissions, 1);
         }
     };
+
+    Y_UNIT_TEST(SlotRestartDrainsOutstandingPBWriteAndRecoversBothRecords) {
+        if (!NPDisk::RequireUring()) { return; }
+        using namespace NDDisk;
+        using TStatus = NKikimrBlobStorage::NDDisk::TReplyStatus;
+        TRequestedPDiskRestartFixture f;
+        f.Connect(f.DDiskServiceId);
+        auto creds = f.Connect(f.PBService);
+        const auto lookup = [&](TActorId service) {
+            return f.Runtime.GetNode(f.NodeId)->ActorSystem->LookupLocalService(service);
+        };
+        const auto parent = f.LookupDDiskActor();
+        const auto child = lookup(f.PBService);
+        const auto pdiskService = MakeBlobStoragePDiskID(f.NodeId, f.PDiskId);
+        const auto pdisk = lookup(pdiskService);
+        const TBlockSelector selA(7, 4096, 4096), selB(9, 8192, 4096);
+        constexpr ui64 lsnA = 17, lsnB = 29;
+
+        const auto write = [&](ui64 lsn, const TBlockSelector& sel, char value) {
+            auto data = TRcBuf::UninitializedPageAligned(sel.Size);
+            memset(data.GetDataMut(), value, sel.Size);
+            auto req = std::make_unique<TEvWritePersistentBuffer>(creds, sel, lsn, TWriteInstruction(0));
+            req->AddPayload(TRope(std::move(data)));
+            f.Send(f.PBService, req.release(), lsn);
+        };
+        const auto expectWriteOK = [&](ui64 lsn) {
+            auto reply = f.Grab<TEvWritePersistentBufferResult>();
+            UNIT_ASSERT_VALUES_EQUAL(reply->Cookie, lsn);
+            UNIT_ASSERT_C(reply->Get()->Record.GetStatus() == TStatus::OK, reply->Get()->Record.DebugString());
+        };
+        write(lsnA, selA, 'A');
+        expectWriteOK(lsnA);
+        UNIT_ASSERT(f.Runtime.WrapInActorContext(child, [&](IActor* actor) {
+            f.Router = std::dynamic_pointer_cast<NPDisk::TUringRouter>(static_cast<TDDiskActor*>(actor)->UringRouter);
+        }));
+        UNIT_ASSERT(f.Router);
+        NPDisk::TUringRouterTestPeer::WaitSync(*f.Router);
+
+        bool childPoison = false, parentDrain = false;
+        std::vector<TActorId> gone;
+        f.Runtime.FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            const auto type = ev->GetTypeRewrite();
+            if (type == TEvents::TSystem::Poison && ev->Recipient == child && ev->Sender == parent) {
+                childPoison = true;
+            } else if (type == TDDiskActor::TEvPrivate::EvCompleteStop && ev->Recipient == parent) {
+                parentDrain = true;
+            } else if (type == TEvents::TEvGone::EventType && (ev->Sender == parent || ev->Sender == child)) {
+                gone.push_back(ev->Sender);
+                Cerr << "PB slot restart: delivered " << (ev->Sender == child ? "PB Gone" : "DDisk Gone") << Endl;
+            }
+            return true;
+        };
+        Y_DEFER { f.Runtime.FilterFunction = {}; };
+
+        f.Armed.store(true);
+        write(lsnB, selB, 'B');
+        f.Runtime.Sim([&] { return !f.Admissions.load(); });
+        f.FirstCallback.WaitI();
+        UNIT_ASSERT_VALUES_EQUAL(f.Admissions.load(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(f.Callbacks.load(), 1u);
+        f.RestartDDisk(); // TEvAskRestartVDisk to the real NodeWarden; keep the PDisk running.
+        f.Runtime.Sim([&] { return !childPoison || !parentDrain; });
+        for (const auto id : {parent, child}) {
+            f.Send(id, new TEvConnect());
+            auto response = f.Grab<TEvConnectResult>();
+            UNIT_ASSERT(response->Get()->Record.GetStatus() == TStatus::SESSION_MISMATCH);
+        }
+        UNIT_ASSERT(gone.empty());
+        UNIT_ASSERT_VALUES_EQUAL(f.LookupDDiskActor(), parent);
+        UNIT_ASSERT(f.Runtime.WrapInActorContext(child, [](IActor* actor) {
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<TDDiskActor*>(actor)->GetDirectIoInflight(), 1u);
+        }));
+        Cerr << "PB slot restart: A OK, B callback held, both actors stopping, parent drained, no Gone" << Endl;
+
+        f.Armed.store(false);
+        f.ReleaseFirst.Signal();
+        // The dispatcher is idle while the native callback publishes B's part result and retires.
+        NPDisk::TUringRouterTestPeer::WaitSync(*f.Router);
+        UNIT_ASSERT(f.Runtime.WrapInActorContext(child, [](IActor* actor) {
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<TDDiskActor*>(actor)->GetDirectIoInflight(), 0u);
+        }));
+        Cerr << "PB slot restart: B callback retired" << Endl;
+        expectWriteOK(lsnB);
+        Cerr << "PB slot restart: caller observed B OK" << Endl;
+        f.Runtime.Sim([&] { return !f.LookupDDiskActor() || f.LookupDDiskActor() == parent; });
+        UNIT_ASSERT_VALUES_EQUAL(gone.size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(gone[0], child);
+        UNIT_ASSERT_VALUES_EQUAL(gone[1], parent);
+        UNIT_ASSERT_VALUES_EQUAL(lookup(pdiskService), pdisk);
+
+        f.Connect(f.DDiskServiceId);
+        creds = f.Connect(f.PBService, /*registerBuffer=*/false);
+        UNIT_ASSERT_UNEQUAL(lookup(f.PBService), child);
+        f.Send(f.PBService, new TEvListPersistentBuffer(creds));
+        auto list = f.Grab<TEvListPersistentBufferResult>();
+        UNIT_ASSERT_C(list->Get()->Record.GetStatus() == TStatus::OK, list->Get()->Record.DebugString());
+        std::map<ui64, TBlockSelector> expected{{lsnA, selA}, {lsnB, selB}};
+        for (const auto& record : list->Get()->Record.GetRecords()) {
+            const auto it = expected.find(record.GetLsn());
+            UNIT_ASSERT_C(it != expected.end(), "Unexpected or duplicate LSN " << record.GetLsn());
+            UNIT_ASSERT_VALUES_EQUAL(record.GetGeneration(), creds.Generation);
+            UNIT_ASSERT_VALUES_EQUAL(record.GetSelector().GetVChunkIndex(), it->second.VChunkIndex);
+            UNIT_ASSERT_VALUES_EQUAL(record.GetSelector().GetOffsetInBytes(), it->second.OffsetInBytes);
+            UNIT_ASSERT_VALUES_EQUAL(record.GetSelector().GetSize(), it->second.Size);
+            expected.erase(it);
+        }
+        UNIT_ASSERT(expected.empty());
+        const auto checkRead = [&](ui64 lsn, const TBlockSelector& sel, char value) {
+            f.Send(f.PBService, new TEvReadPersistentBuffer(creds, sel, lsn, creds.Generation, {true}));
+            auto read = f.Grab<TEvReadPersistentBufferResult>();
+            UNIT_ASSERT_C(read->Get()->Record.GetStatus() == TStatus::OK, read->Get()->Record.DebugString());
+            UNIT_ASSERT_VALUES_EQUAL(read->Get()->GetPayload(0).ConvertToString(), TString(sel.Size, value));
+        };
+        checkRead(lsnA, selA, 'A');
+        checkRead(lsnB, selB, 'B');
+        Cerr << "PB slot restart: original registration, both exact selectors and full payloads recovered" << Endl;
+    }
 
     Y_UNIT_TEST(RequestedPDiskRestartFixtureRegistersPersistentBufferWithFallback) {
         TRequestedPDiskRestartFixture fixture(false);
