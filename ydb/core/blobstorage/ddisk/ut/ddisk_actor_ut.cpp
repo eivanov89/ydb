@@ -12943,6 +12943,24 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             }});
     }
 
+    // The writers set the signature correction of a location exactly when the unique id of the header
+    // starts with the first signature byte, so restore takes the expected stamp from the id alone. Here
+    // record 2 is made to name the data sector of record 1 with the correction set: its id starts with
+    // another byte, so the stamp of record 1, which differs from that id only in the first byte, must
+    // not match, and record 1 must stay.
+    Y_UNIT_TEST(PersistentBufferRestoreDropsRecordWithDamagedSignatureCorrection) {
+        CheckPersistentBufferRestore(179, {.CorruptLocations =
+            [](const TRestoreCheck::TLocationDamage& damage) {
+                const ui64 signatureByte = NDDisk::TPersistentBufferHeader::PersistentBufferHeaderSignature[0];
+                const ui64 record2UniqueId = damage.Header.HeaderUniqueId;
+                // Zeroing the first byte of the id of record 2 gives the stamp of record 1.
+                UNIT_ASSERT_VALUES_EQUAL(damage.Record1HeaderUniqueId, record2UniqueId & ~ui64(0xFF));
+                UNIT_ASSERT((record2UniqueId & 0xFF) != 0 && (record2UniqueId & 0xFF) != signatureByte);
+                damage.Locations[0] = damage.Record1Location;
+                damage.Locations[0].HasSignatureCorrection = 1;
+            }});
+    }
+
     // Headers written before such unique ids were skipped can carry one that ends in the first signature
     // byte: the first stamp byte of their data sectors is zero on disk and the location has a signature
     // correction. Restore must still match that stamp to its header.

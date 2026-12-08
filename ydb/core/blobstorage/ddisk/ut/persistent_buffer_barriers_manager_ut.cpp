@@ -47,6 +47,45 @@ TPersistentBufferFastErases MakeCompactEraseHeader(ui64 first) {
     return header;
 }
 
+// Erase headers of tablet 100 in either list encoding. `intact` (RecordLsn 1) lists LSNs 100 and 105.
+// `damaged` (RecordLsn 2) is the header of the list 100, 105, 106, 107 with the entry after 105 damaged
+// to zero: it reads as the list 100, 105 followed by nonzero bytes after the terminator.
+std::pair<TPersistentBufferFastErases, TPersistentBufferFastErases> MakeTruncatedEraseHeaders(bool isCompact,
+    bool checksumsDisabled)
+{
+    TPersistentBufferFastErases intact;
+    memset(&intact, 0, sizeof(intact));
+    intact.Header.Flags = TPersistentBufferHeader::IS_ERASE
+        | (isCompact ? TPersistentBufferHeader::IS_ERASE_COMPACT : TPersistentBufferHeader::NONE)
+        | (checksumsDisabled ? TPersistentBufferHeader::CHECKSUMS_DISABLED : TPersistentBufferHeader::NONE);
+    intact.Header.RecordLsn = 1;
+    intact.TabletId = 100;
+    intact.Generation = 1;
+    auto damaged = intact;
+    damaged.Header.RecordLsn = 2;
+    if (isCompact) {
+        const ui64 first = 100;
+        memcpy(intact.CompactLsns, &first, sizeof(first));
+        intact.CompactLsns[sizeof(ui64)] = 0x05;
+        memcpy(damaged.CompactLsns, &first, sizeof(first));
+        // Deltas 5, 1, 1 with the middle one damaged to a terminator.
+        damaged.CompactLsns[sizeof(ui64)] = 0x05;
+        damaged.CompactLsns[sizeof(ui64) + 1] = 0x00;
+        damaged.CompactLsns[sizeof(ui64) + 2] = 0x01;
+    } else {
+        const ui64 intactLsns[] = {100, 105};
+        for (size_t i = 0; i < std::size(intactLsns); ++i) {
+            memcpy(intact.CompactLsns + i * sizeof(ui64), &intactLsns[i], sizeof(ui64));
+        }
+        // The third LSN, 106, is damaged to zero.
+        const ui64 damagedLsns[] = {100, 105, 0, 107};
+        for (size_t i = 0; i < std::size(damagedLsns); ++i) {
+            memcpy(damaged.CompactLsns + i * sizeof(ui64), &damagedLsns[i], sizeof(ui64));
+        }
+    }
+    return {intact, damaged};
+}
+
 static constexpr ui32 MaxRawLsns = TPersistentBufferFastErases::ErasesBufferSize / sizeof(ui64);
 
 } // namespace
@@ -1368,6 +1407,39 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
             UNIT_ASSERT_VALUES_EQUAL_C(mgr.GetErasesCount(100), 2, reverse);
             UNIT_ASSERT_VALUES_EQUAL_C(mgr.Erases.at({100, 0}).HeaderLsn, 1, reverse);
             UNIT_ASSERT_VALUES_EQUAL_C(mgr.Erases.at({100, 0}).SectorIdx, 1, reverse);
+        }
+    }
+
+    // Compact zero-fills the buffer after the list, so in a header without a checksum a nonzero byte after
+    // the terminator means the list was cut short by damage; such a header must not replace an intact
+    // older one.
+    Y_UNIT_TEST(AddEraseKeepsOlderRecordWhenNewerIsTruncated) {
+        for (bool isCompact : {true, false}) {
+            const auto [intact, damaged] = MakeTruncatedEraseHeaders(isCompact, /*checksumsDisabled=*/true);
+            for (bool reverse : {false, true}) {
+                auto mgr = MakeManager();
+                if (reverse) {
+                    UNIT_ASSERT_C(!mgr.AddErase(&damaged.Header, 0, 2), "isCompact " << isCompact);
+                    UNIT_ASSERT_C(mgr.AddErase(&intact.Header, 0, 1), "isCompact " << isCompact);
+                } else {
+                    UNIT_ASSERT_C(mgr.AddErase(&intact.Header, 0, 1), "isCompact " << isCompact);
+                    UNIT_ASSERT_C(!mgr.AddErase(&damaged.Header, 0, 2), "isCompact " << isCompact);
+                }
+                UNIT_ASSERT_VALUES_EQUAL_C(mgr.GetErasesCount(100), 2, "isCompact " << isCompact << " reverse " << reverse);
+                UNIT_ASSERT_VALUES_EQUAL_C(mgr.Erases.at({100, 0}).HeaderLsn, 1, "isCompact " << isCompact << " reverse " << reverse);
+                UNIT_ASSERT_VALUES_EQUAL_C(mgr.Erases.at({100, 0}).SectorIdx, 1, "isCompact " << isCompact << " reverse " << reverse);
+            }
+        }
+    }
+
+    // A checksum-verified header is taken as written: headers written before the tail was zero-filled can
+    // have other bytes after the terminator.
+    Y_UNIT_TEST(AddEraseAcceptsBytesAfterTerminatorInChecksummedRecord) {
+        for (bool isCompact : {true, false}) {
+            const auto damaged = MakeTruncatedEraseHeaders(isCompact, /*checksumsDisabled=*/false).second;
+            auto mgr = MakeManager();
+            UNIT_ASSERT_C(mgr.AddErase(&damaged.Header, 0, 2), "isCompact " << isCompact);
+            UNIT_ASSERT_VALUES_EQUAL_C(mgr.GetErasesCount(100), 2, "isCompact " << isCompact);
         }
     }
 
