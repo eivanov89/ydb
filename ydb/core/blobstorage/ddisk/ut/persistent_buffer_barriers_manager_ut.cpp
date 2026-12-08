@@ -1496,11 +1496,15 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
             return reinterpret_cast<TPersistentBufferLsnRecordHeader*>(sector.data() + offset);
         };
 
+        // HeaderDataSize is set to where the records of a consistent header end, so that each invalid case
+        // below fails for its stated reason.
         header->BatchSize = 0;
+        header->HeaderDataSize = first;
         UNIT_ASSERT(IsPersistentBufferBatchLayoutValid(*header, sectorSize));
 
         // A record always spans a whole, nonzero number of sectors.
         header->BatchSize = 1;
+        header->HeaderDataSize = first + recHdr + loc;
         UNIT_ASSERT(!IsPersistentBufferBatchLayoutValid(*header, sectorSize));
         record(first)->Size = sectorSize - 1;
         UNIT_ASSERT(!IsPersistentBufferBatchLayoutValid(*header, sectorSize));
@@ -1512,8 +1516,10 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         // A single record of the maximum size (with payload checksums) fits; one more sector does not.
         record(first)->Size = 128 * sectorSize;
         record(first)->Flags = TPersistentBufferLsnRecordHeader::HAS_PAYLOAD_CHECKSUMS;
+        header->HeaderDataSize = first + recHdr + 128 * (loc + sizeof(ui64));
         UNIT_ASSERT(IsPersistentBufferBatchLayoutValid(*header, sectorSize));
         record(first)->Size = 129 * sectorSize;
+        header->HeaderDataSize = first + recHdr + 129 * (loc + sizeof(ui64));
         UNIT_ASSERT(!IsPersistentBufferBatchLayoutValid(*header, sectorSize));
 
         // Two records of 100 sectors: the location arrays fit, the payload checksum arrays do not.
@@ -1522,12 +1528,14 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         const ui32 second = first + recHdr + 100 * loc;
         record(first)->Size = 100 * sectorSize;
         record(second)->Size = 100 * sectorSize;
+        header->HeaderDataSize = second + recHdr + 100 * loc;
         UNIT_ASSERT(IsPersistentBufferBatchLayoutValid(*header, sectorSize));
         memset(sector.data() + second, 0, recHdr);
         const ui32 secondWithChecksums = first + recHdr + 100 * (loc + sizeof(ui64));
         record(first)->Flags = TPersistentBufferLsnRecordHeader::HAS_PAYLOAD_CHECKSUMS;
         record(secondWithChecksums)->Size = 100 * sectorSize;
         record(secondWithChecksums)->Flags = TPersistentBufferLsnRecordHeader::HAS_PAYLOAD_CHECKSUMS;
+        header->HeaderDataSize = secondWithChecksums + recHdr + 100 * (loc + sizeof(ui64));
         UNIT_ASSERT(!IsPersistentBufferBatchLayoutValid(*header, sectorSize));
 
         // A later bad record invalidates the whole header.
@@ -1535,6 +1543,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         header->BatchSize = 2;
         record(first)->Size = 100 * sectorSize;
         record(second)->Size = 129 * sectorSize;
+        header->HeaderDataSize = second + recHdr + 129 * loc;
         UNIT_ASSERT(!IsPersistentBufferBatchLayoutValid(*header, sectorSize));
 
         // BatchSize larger than the sector can hold: every record is valid but they run out of space.
@@ -1545,8 +1554,10 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
             record(first + i * oneSectorRecordSize)->Size = sectorSize;
         }
         header->BatchSize = fitting;
+        header->HeaderDataSize = first + fitting * oneSectorRecordSize;
         UNIT_ASSERT(IsPersistentBufferBatchLayoutValid(*header, sectorSize));
         header->BatchSize = fitting + 1;
+        header->HeaderDataSize = first + (fitting + 1) * oneSectorRecordSize;
         UNIT_ASSERT(!IsPersistentBufferBatchLayoutValid(*header, sectorSize));
         header->BatchSize = Max<ui32>();
         UNIT_ASSERT(!IsPersistentBufferBatchLayoutValid(*header, sectorSize));
@@ -1559,10 +1570,50 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         std::vector<ui8> sector(2 * exactSize, 0);
         auto* header = reinterpret_cast<TPersistentBufferHeader*>(sector.data());
         header->BatchSize = 1;
+        header->HeaderDataSize = exactSize;
         reinterpret_cast<TPersistentBufferLsnRecordHeader*>(sector.data() + sizeof(TPersistentBufferHeader))->Size = 2 * exactSize;
         UNIT_ASSERT(IsPersistentBufferBatchLayoutValid(*header, exactSize));
         reinterpret_cast<TPersistentBufferLsnRecordHeader*>(sector.data() + sizeof(TPersistentBufferHeader))->Size = 2 * (exactSize - 1);
         UNIT_ASSERT(!IsPersistentBufferBatchLayoutValid(*header, exactSize - 1));
+    }
+
+    // Both writers store in HeaderDataSize the exact end of the last record's metadata, so a header whose
+    // records end anywhere else is invalid, even when they fit the sector.
+    Y_UNIT_TEST(BatchLayoutValidationHeaderDataSize) {
+        constexpr ui32 sectorSize = 4096;
+        constexpr ui32 first = sizeof(TPersistentBufferHeader);
+        constexpr ui32 end = first + sizeof(TPersistentBufferLsnRecordHeader) + sizeof(TPersistentBufferSectorInfo);
+        std::vector<ui8> sector(sectorSize, 0);
+        auto* header = reinterpret_cast<TPersistentBufferHeader*>(sector.data());
+        auto* record = reinterpret_cast<TPersistentBufferLsnRecordHeader*>(sector.data() + first);
+        header->BatchSize = 1;
+        record->Size = sectorSize;
+        header->HeaderDataSize = end;
+        UNIT_ASSERT(IsPersistentBufferBatchLayoutValid(*header, sectorSize));
+        for (const ui32 headerDataSize : {end - 1, end + 1, 0u, sectorSize, Max<ui32>()}) {
+            header->HeaderDataSize = headerDataSize;
+            UNIT_ASSERT_C(!IsPersistentBufferBatchLayoutValid(*header, sectorSize), "headerDataSize " << headerDataSize);
+        }
+
+        // A damaged Size or Flags moves the end of the records away from HeaderDataSize.
+        header->HeaderDataSize = end;
+        record->Size = 2 * sectorSize;
+        UNIT_ASSERT(!IsPersistentBufferBatchLayoutValid(*header, sectorSize));
+        record->Size = sectorSize;
+        record->Flags = TPersistentBufferLsnRecordHeader::HAS_PAYLOAD_CHECKSUMS;
+        UNIT_ASSERT(!IsPersistentBufferBatchLayoutValid(*header, sectorSize));
+        record->Flags = TPersistentBufferLsnRecordHeader::NONE;
+        UNIT_ASSERT(IsPersistentBufferBatchLayoutValid(*header, sectorSize));
+
+        // An empty batch ends right after the header.
+        header->BatchSize = 0;
+        UNIT_ASSERT(!IsPersistentBufferBatchLayoutValid(*header, sectorSize));
+        for (const ui32 headerDataSize : {first - 1, first + 1, 0u, sectorSize}) {
+            header->HeaderDataSize = headerDataSize;
+            UNIT_ASSERT_C(!IsPersistentBufferBatchLayoutValid(*header, sectorSize), "headerDataSize " << headerDataSize);
+        }
+        header->HeaderDataSize = first;
+        UNIT_ASSERT(IsPersistentBufferBatchLayoutValid(*header, sectorSize));
     }
 
 } // Y_UNIT_TEST_SUITE
