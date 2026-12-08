@@ -12983,6 +12983,13 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                 memcpy(&verifiedLocation, chunk.data() + verifiedHeader.second + LocationOffset, sizeof(verifiedLocation));
             }
             UNIT_ASSERT(!(verified.Flags & NDDisk::TPersistentBufferHeader::CHECKSUMS_DISABLED));
+            // The stamp check must pass for the redirected location, so that only the shared sector decides.
+            {
+                const TString& chunk = chunkData.at(static_cast<ui32>(verifiedLocation.ChunkIdx));
+                ui64 stamp = 0;
+                memcpy(&stamp, chunk.data() + static_cast<ui32>(verifiedLocation.SectorIdx) * BlockSize, sizeof(stamp));
+                UNIT_ASSERT_VALUES_EQUAL(stamp, 0u);
+            }
 
             char* sector = chunkData.at(uncheckedHeader.first).Detach() + uncheckedHeader.second;
             NDDisk::TPersistentBufferHeader unchecked;

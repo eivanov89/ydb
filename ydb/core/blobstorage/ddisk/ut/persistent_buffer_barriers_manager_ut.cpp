@@ -1501,10 +1501,12 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         header->HeaderDataSize = first;
         UNIT_ASSERT(IsPersistentBufferBatchLayoutValid(*header, sectorSize));
 
-        // A record always spans a whole, nonzero number of sectors.
+        // A record always spans a whole, nonzero number of sectors. A record without data sectors would
+        // end right after its header.
         header->BatchSize = 1;
-        header->HeaderDataSize = first + recHdr + loc;
+        header->HeaderDataSize = first + recHdr;
         UNIT_ASSERT(!IsPersistentBufferBatchLayoutValid(*header, sectorSize));
+        header->HeaderDataSize = first + recHdr + loc;
         record(first)->Size = sectorSize - 1;
         UNIT_ASSERT(!IsPersistentBufferBatchLayoutValid(*header, sectorSize));
         record(first)->Size = sectorSize + 5;
