@@ -384,13 +384,26 @@ namespace NKikimr::NDDisk {
         return true;
     }
 
-    std::optional<std::vector<ui64>> TPersistentBufferBarriersManager::Uncompact(const ui8* data, bool isCompact) {
+    std::optional<std::vector<ui64>> TPersistentBufferBarriersManager::Uncompact(const ui8* data, bool isCompact,
+        bool zeroTailRequired)
+    {
         std::vector<ui64> res;
         constexpr size_t lsnSize = sizeof(ui64);
+        // Returns the list that ends at `end` unless a zero tail is required and the bytes after it are not zero.
+        const auto finish = [&](size_t end) -> std::optional<std::vector<ui64>> {
+            if (zeroTailRequired) {
+                for (size_t pos = end; pos < TPersistentBufferFastErases::ErasesBufferSize; ++pos) {
+                    if (data[pos] != 0) {
+                        return std::nullopt;
+                    }
+                }
+            }
+            return std::move(res);
+        };
         ui64 first = 0;
         memcpy(&first, data, lsnSize);
         if (first == 0) {
-            return res;
+            return finish(lsnSize);
         }
         res.push_back(first);
 
@@ -401,12 +414,12 @@ namespace NKikimr::NDDisk {
                 ui64 v = 0;
                 memcpy(&v, data + pos, lsnSize);
                 if (v == 0) {
-                    return res;
+                    return finish(pos + lsnSize);
                 }
                 res.push_back(v);
                 pos += lsnSize;
             }
-            return res;
+            return finish(pos);
         }
         ui64 prev = first;
         size_t pos = lsnSize;
@@ -439,7 +452,7 @@ namespace NKikimr::NDDisk {
                 return std::nullopt;
             }
             if (delta == 0) {
-                return res;
+                return finish(pos);
             }
             if (delta > Max<ui64>() - prev) {
                 return std::nullopt;
@@ -448,7 +461,7 @@ namespace NKikimr::NDDisk {
             res.push_back(prev);
         }
 
-        return res;
+        return finish(pos);
     }
 
     std::optional<TFastErase> TPersistentBufferBarriersManager::Erase(ui64 tabletId, ui32 generation, std::vector<ui64>& lsns,
@@ -509,7 +522,8 @@ namespace NKikimr::NDDisk {
                 {"recordLsn", header->RecordLsn});
             return false;
         }
-        auto lsns = Uncompact(erasesHeader->CompactLsns, header->Flags & TPersistentBufferHeader::IS_ERASE_COMPACT);
+        auto lsns = Uncompact(erasesHeader->CompactLsns, header->Flags & TPersistentBufferHeader::IS_ERASE_COMPACT,
+            header->Flags & TPersistentBufferHeader::CHECKSUMS_DISABLED);
         if (!lsns) {
             YDB_LOG_ERROR("TPersistentBufferBarriersManager::AddErase malformed erase record is skipped",
                 {"marker", "BSDD47"},

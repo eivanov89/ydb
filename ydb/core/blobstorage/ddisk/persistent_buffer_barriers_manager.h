@@ -108,8 +108,10 @@ namespace NKikimr::NDDisk {
         bool AddBarrier(const TPersistentBufferHeader* header, ui32 chunkIdx, ui32 sectorIdx);
 
         bool Compact(std::vector<ui64>& oldLsns, std::vector<ui64>& newLsns, TPersistentBufferFastErases& header);
-        // Returns nullopt when the encoding read from disk is malformed.
-        std::optional<std::vector<ui64>> Uncompact(const ui8* data, bool isCompact);
+        // Returns nullopt when the encoding read from disk is malformed. Compact zero-fills the buffer after
+        // the list, so with `zeroTailRequired` a nonzero byte after the end of the list makes the record
+        // malformed: it means a damaged byte ended the list early.
+        std::optional<std::vector<ui64>> Uncompact(const ui8* data, bool isCompact, bool zeroTailRequired = false);
         bool CanFastErase(ui64 tabletId, ui32 generation, ui8 directBlockGroupIndex = 0);
         ui32 GetErasesCount(ui64 tabletId, ui8 directBlockGroupIndex = 0);
         std::optional<TFastErase> Erase(ui64 tabletId, ui32 generation, std::vector<ui64>& lsns, TPersistentBufferSpaceAllocator& allocator, ui8 directBlockGroupIndex = 0);

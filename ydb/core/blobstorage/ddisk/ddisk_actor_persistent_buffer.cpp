@@ -850,13 +850,16 @@ namespace NKikimr::NDDisk {
                             return true;
                         }
                         if (pair.second.ChecksumsDisabled) {
-                            // A signature correction zeroes the first stamp byte on disk, so only the
-                            // expected id is masked: the stamp of another header must not match.
-                            ui64 expectedId = pair.second.HeaderUniqueId;
-                            if (sector.HasSignatureCorrection) {
-                                reinterpret_cast<ui8*>(&expectedId)[0] = 0;
+                            // The stamp is the unique id of the header, stored with its first byte zeroed
+                            // when that byte equals the first signature byte. The signature correction of
+                            // the location is not consulted: without a checksum it may be damaged and would
+                            // make the stamp of another header match.
+                            ui64 expectedStamp = pair.second.HeaderUniqueId;
+                            if (reinterpret_cast<const ui8*>(&expectedStamp)[0]
+                                    == TPersistentBufferHeader::PersistentBufferHeaderSignature[0]) {
+                                reinterpret_cast<ui8*>(&expectedStamp)[0] = 0;
                             }
-                            if (dataSectorInfo.HeaderUniqueId != expectedId) {
+                            if (dataSectorInfo.HeaderUniqueId != expectedStamp) {
                                 return true;
                             }
                         } else if (dataSectorInfo.Checksum != sector.ChecksumOrData) {
