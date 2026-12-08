@@ -1528,8 +1528,8 @@ namespace NKikimr::NDDisk {
         // A data sector belongs to exactly one live record, and marking it occupied twice aborts. A record
         // restored from a header without a checksum is dropped when another location names one of its data
         // sectors: its location may be damaged (a sector written under the same header carries the same stamp),
-        // and the stamp check alone does not tell which claim is true. This covers only headers that nothing
-        // protects; records of checksum-verified headers are handled as before.
+        // and the stamp check alone does not tell which claim is true. Records of checksum-verified headers
+        // are not examined here: a sector shared by two of them still aborts in MarkOccupied.
         void DropUncheckedPersistentBufferRecordsWithSharedSectors();
         void ReplyReadPersistentBuffer(ui64 operationCookie);
         void ReplyReadPersistentBuffer(TPersistentBuffer::TRecord& pr, NKikimrBlobStorage::NDDisk::TReplyStatus::E status, std::optional<TString> errorMessage);

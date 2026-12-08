@@ -1421,9 +1421,8 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         UNIT_ASSERT(mgr.AddBarrier(&header.Header, 0, 1));
         UNIT_ASSERT_VALUES_EQUAL(mgr.PersistentBufferBarriers.size(), 6);
 
-        // Chunk 0 has two owned, free sectors and sector 1 is the real barrier sector. Marking a
-        // sector occupied for the empty entries would abort: the old resize() left them at chunk 0
-        // sector 0, which would be marked occupied once per entry.
+        // Chunk 0 has two owned, free sectors and sector 1 is the real barrier sector. An entry without
+        // a sector must not be marked occupied: it would name chunk 0 sector 0 once per entry and abort.
         TPersistentBufferSpaceAllocator alloc(/*sectorsInChunk=*/2);
         alloc.AddNewChunk(0);
         std::map<TPersistentBufferId, TPersistentBuffer> buffers;

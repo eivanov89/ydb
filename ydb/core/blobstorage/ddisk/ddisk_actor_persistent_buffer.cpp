@@ -807,7 +807,8 @@ namespace NKikimr::NDDisk {
         if (PersistentBufferRestoreChunksInflight == 0) {
             for (auto& [bufferId, pb] : PersistentBuffers) {
                 const ui64 tabletId = bufferId.TabletId;
-                std::erase_if(pb.Records, [this, tabletId](const auto& pair) {
+                const ui32 generation = bufferId.Generation;
+                std::erase_if(pb.Records, [this, tabletId, generation](const auto& pair) {
                     // Sectors[0] is the header sector itself (see the push_back at chunk restore
                     // time above), not a payload data sector - it is never populated in
                     // PersistentBufferDataSectorsInfo (that map is only filled for sectors that do
@@ -828,6 +829,7 @@ namespace NKikimr::NDDisk {
                                 {"marker", "BSPB"},
                                 {"PBufferId", SelfId()},
                                 {"tabletId", tabletId},
+                                {"generation", generation},
                                 {"lsn", pair.first},
                                 {"chunkIdx", locationChunkIdx},
                                 {"sectorIdx", locationSectorIdx});
