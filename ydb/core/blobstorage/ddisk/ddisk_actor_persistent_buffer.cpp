@@ -641,6 +641,43 @@ namespace NKikimr::NDDisk {
         return true;
     }
 
+    void TDDiskActor::DropPersistentBufferRecordsWithSharedSectors() {
+        absl::flat_hash_map<TPersistentBufferLocation, ui32> claims;
+        for (const auto& [_, pb] : PersistentBuffers) {
+            for (const auto& [__, record] : pb.Records) {
+                for (size_t i = 1; i < record.Sectors.size(); ++i) {
+                    const auto& sector = record.Sectors[i];
+                    ++claims[TPersistentBufferLocation{static_cast<ui32>(sector.ChunkIdx), static_cast<ui32>(sector.SectorIdx)}];
+                }
+            }
+        }
+        for (auto& item : PersistentBuffers) {
+            const TPersistentBufferId& bufferId = item.first;
+            TPersistentBuffer& buffer = item.second;
+            std::erase_if(buffer.Records, [&](const auto& pair) {
+                for (size_t i = 1; i < pair.second.Sectors.size(); ++i) {
+                    const auto& sector = pair.second.Sectors[i];
+                    const ui32 chunkIdx = static_cast<ui32>(sector.ChunkIdx);
+                    const ui32 sectorIdx = static_cast<ui32>(sector.SectorIdx);
+                    if (claims.at(TPersistentBufferLocation{chunkIdx, sectorIdx}) > 1) {
+                        YDB_LOG_ERROR_COMP(NKikimrServices::BS_PERSISTENT_BUFFER, "TDDiskActor::StartRestorePersistentBuffer record shares a data sector with another location, record is dropped",
+                            {"marker", "BSPB"},
+                            {"PBufferId", SelfId()},
+                            {"tabletId", bufferId.TabletId},
+                            {"generation", bufferId.Generation},
+                            {"lsn", pair.first},
+                            {"chunkIdx", chunkIdx},
+                            {"sectorIdx", sectorIdx});
+                        buffer.Size -= pair.second.Size;
+                        return true;
+                    }
+                }
+                return false;
+            });
+        }
+        std::erase_if(PersistentBuffers, [](const auto& pb) { return pb.second.Records.empty(); });
+    }
+
     void TDDiskActor::RestorePersistentBufferChunk(TDDiskActor::TEvPrivate::TEvReadPersistentBufferPart::TPtr ev) {
         ui32 chunkIdx = ev->Get()->PartCookie;
         auto& data = ev->Get()->Data;
@@ -700,6 +737,7 @@ namespace NKikimr::NDDisk {
                         {"chunkIdx", chunkIdx},
                         {"sectorIdx", sectorIdx},
                         {"batchSize", header->BatchSize},
+                        {"headerDataSize", header->HeaderDataSize},
                         {"checksumsDisabled", checksumsDisabled});
                     continue;
                 }
@@ -749,6 +787,7 @@ namespace NKikimr::NDDisk {
                 }
             } else {
                 auto& dataSectorInfo = PersistentBufferDataSectorsInfo[chunkIdx][sectorIdx];
+                dataSectorInfo.IsData = true;
                 dataSectorInfo.Checksum = CalculateChecksum(dataPos);
                 memcpy(&dataSectorInfo.HeaderUniqueId, dataPos.ContiguousData(), sizeof(dataSectorInfo.HeaderUniqueId));
             }
@@ -756,8 +795,9 @@ namespace NKikimr::NDDisk {
 
         StartRestorePersistentBuffer();
         if (PersistentBufferRestoreChunksInflight == 0) {
-            for (auto& [_, pb] : PersistentBuffers) {
-                std::erase_if(pb.Records, [this](const auto& pair) {
+            for (auto& [bufferId, pb] : PersistentBuffers) {
+                const ui64 tabletId = bufferId.TabletId;
+                std::erase_if(pb.Records, [this, tabletId](const auto& pair) {
                     // Sectors[0] is the header sector itself (see the push_back at chunk restore
                     // time above), not a payload data sector - it is never populated in
                     // PersistentBufferDataSectorsInfo (that map is only filled for sectors that do
@@ -765,8 +805,32 @@ namespace NKikimr::NDDisk {
                     // payload sectors, i.e. indices [1, Sectors.size()).
                     for (size_t i = 1; i < pair.second.Sectors.size(); ++i) {
                         const auto& sector = pair.second.Sectors[i];
+                        const ui32 locationChunkIdx = static_cast<ui32>(sector.ChunkIdx);
+                        const ui32 locationSectorIdx = static_cast<ui32>(sector.SectorIdx);
+                        // A chunk whose sectors all became free may have been released while a stale
+                        // header still names it.
+                        const auto chunkIt = PersistentBufferDataSectorsInfo.find(locationChunkIdx);
+                        if (chunkIt == PersistentBufferDataSectorsInfo.end()) {
+                            return true;
+                        }
+                        if (locationSectorIdx >= chunkIt->second.size()) {
+                            YDB_LOG_ERROR_COMP(NKikimrServices::BS_PERSISTENT_BUFFER, "TDDiskActor::StartRestorePersistentBuffer record location beyond the chunk, record is dropped",
+                                {"marker", "BSPB"},
+                                {"PBufferId", SelfId()},
+                                {"tabletId", tabletId},
+                                {"lsn", pair.first},
+                                {"chunkIdx", locationChunkIdx},
+                                {"sectorIdx", locationSectorIdx});
+                            return true;
+                        }
+                        const auto& dataSectorInfo = chunkIt->second[locationSectorIdx];
+                        // A zeroing erase overwrites the first data sector of a record with a signature
+                        // sector and leaves the record header on disk.
+                        if (!dataSectorInfo.IsData) {
+                            return true;
+                        }
                         if (pair.second.ChecksumsDisabled) {
-                            ui64 headerUniqueId = PersistentBufferDataSectorsInfo[sector.ChunkIdx][sector.SectorIdx].HeaderUniqueId;
+                            ui64 headerUniqueId = dataSectorInfo.HeaderUniqueId;
                             ui64 expectedId = pair.second.HeaderUniqueId;
                             if (sector.HasSignatureCorrection) {
                                 reinterpret_cast<ui8*>(&headerUniqueId)[0] = 0;
@@ -775,7 +839,7 @@ namespace NKikimr::NDDisk {
                             if (headerUniqueId != expectedId) {
                                 return true;
                             }
-                        } else if (PersistentBufferDataSectorsInfo[sector.ChunkIdx][sector.SectorIdx].Checksum != sector.ChecksumOrData) {
+                        } else if (dataSectorInfo.Checksum != sector.ChecksumOrData) {
                             return true;
                         }
                     }
@@ -806,6 +870,7 @@ namespace NKikimr::NDDisk {
                     Schedule(delay, new TEvPrivate::TEvProcessPersistentBufferRemoval(key));
                 }
             }
+            DropPersistentBufferRecordsWithSharedSectors();
 
             // When BatchSize > 1, multiple records share the same header sector (Sectors[0]).
             // MarkOccupied must be called for that sector only once; subsequent records in the

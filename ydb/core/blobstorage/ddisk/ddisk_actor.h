@@ -1494,8 +1494,10 @@ namespace NKikimr::NDDisk {
         bool PersistentBufferReady = false;
 
         struct TPersistentBufferDataSectorInfo {
-            ui64 Checksum;
-            ui64 HeaderUniqueId;
+            ui64 Checksum = 0;
+            ui64 HeaderUniqueId = 0;
+            // Restore read the sector as data: it does not start with the header signature.
+            bool IsData = false;
         };
         // During restoration every data sector is inspected once for both
         // on-disk formats; the record header flag selects the value to validate.
@@ -1521,6 +1523,10 @@ namespace NKikimr::NDDisk {
         std::vector<std::tuple<ui32, ui32, TRope>> SlicePersistentBufferData(TRope& data, std::vector<TPersistentBufferSectorInfo>& sectors);
         void StartRestorePersistentBuffer();
         void RestorePersistentBufferChunk(TEvPrivate::TEvReadPersistentBufferPart::TPtr ev);
+        // A data sector belongs to exactly one live record. A header without a checksum can carry a damaged
+        // location that names another data sector written under the same header, whose stamp matches. Nothing
+        // tells which of the records is damaged, so every record that shares a data sector is dropped.
+        void DropPersistentBufferRecordsWithSharedSectors();
         void ReplyReadPersistentBuffer(ui64 operationCookie);
         void ReplyReadPersistentBuffer(TPersistentBuffer::TRecord& pr, NKikimrBlobStorage::NDDisk::TReplyStatus::E status, std::optional<TString> errorMessage);
 

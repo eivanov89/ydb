@@ -139,10 +139,12 @@ namespace NKikimr::NDDisk {
     }
 
     // Checks that the record headers, sector location arrays and optional payload checksums that a
-    // batch header sector claims (BatchSize records) lie inside the sector and that every record
-    // spans a whole number of sectors, between 1 and MaxSectorsPerBufferRecord. The sector content is read from disk and,
-    // when checksums are disabled, nothing else protects it, so restore must call this before
-    // walking the records.
+    // batch header sector claims (BatchSize records) lie inside the sector, that every record
+    // spans a whole number of sectors, between 1 and MaxSectorsPerBufferRecord, and that the records
+    // end exactly at HeaderDataSize. Both writers store there the end of the last record's metadata, so
+    // a walk that ends elsewhere was steered by a damaged BatchSize, Size, Flags or HeaderDataSize.
+    // The sector content is read from disk and, when checksums are disabled, nothing else protects it,
+    // so restore must call this before walking the records.
     inline bool IsPersistentBufferBatchLayoutValid(const TPersistentBufferHeader& header, ui32 sectorSize) {
         // Keeps `sectorSize - pos` below from underflowing; a real sector is always larger than the header.
         if (sectorSize < sizeof(TPersistentBufferHeader)) {
@@ -169,6 +171,6 @@ namespace NKikimr::NDDisk {
             }
             pos += recordBytes;
         }
-        return true;
+        return pos == header.HeaderDataSize;
     }
 }
