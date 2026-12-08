@@ -6268,7 +6268,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             UNIT_ASSERT(statuses.emplace(part.GetPersistentBufferId().GetPDiskId(), part.GetResult().GetStatus()).second);
         }
         for (size_t i = 0; i < disks.size(); ++i) {
-            UNIT_ASSERT_VALUES_EQUAL(statuses.at(disks[i].PDiskId), expected[i]);
+            UNIT_ASSERT_C(statuses.at(disks[i].PDiskId) == expected[i], "PDisk " << disks[i].PDiskId);
         }
     }
 
