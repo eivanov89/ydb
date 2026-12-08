@@ -12943,8 +12943,9 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             }});
     }
 
-    // A header whose unique id ends in the first signature byte stamps its data sectors with a signature
-    // correction. Restore must still match such a stamp to its header.
+    // Headers written before such unique ids were skipped can carry one that ends in the first signature
+    // byte: the first stamp byte of their data sectors is zero on disk and the location has a signature
+    // correction. Restore must still match that stamp to its header.
     Y_UNIT_TEST(PersistentBufferRestoreKeepsRecordWithSignatureCorrectedStamp) {
         TTestContext ctx;
         ctx.Runtime.RegisterService(MakeBlobStorageNodeWardenID(NodeId), ctx.Edge);
@@ -12952,16 +12953,13 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         constexpr ui32 SlotId = 1;
         constexpr ui64 TabletId = 177;
         constexpr ui64 UniqueId = 0x100 | NDDisk::TPersistentBufferHeader::PersistentBufferHeaderSignature[0];
+        constexpr size_t LocationOffset = sizeof(NDDisk::TPersistentBufferHeader) + sizeof(NDDisk::TPersistentBufferLsnRecordHeader);
 
         NDDisk::TPersistentBufferFormat format;
         format.EnableChecksums = false;
         const TDiskHandle disk1 = ctx.CreateDDisk(PDiskId, SlotId, format);
         const NDDisk::TQueryCredentials creds1 = Connect(ctx, disk1.PBServiceId, TabletId, 1);
         std::unordered_map<ui32, TString> chunkData = ctx.RegistrationImages.at(disk1.PBServiceId);
-        UNIT_ASSERT(ctx.Runtime.WrapInActorContext(
-            ctx.Runtime.GetNode(NodeId)->ActorSystem->LookupLocalService(disk1.PBServiceId), [&](IActor* actor) {
-                static_cast<NDDisk::TDDiskActor*>(actor)->NextPersistentBufferHeaderUniqueId = UniqueId;
-            }));
 
         auto write = std::make_unique<NDDisk::TEvWritePersistentBuffer>(
             creds1, NDDisk::TBlockSelector(1, 0, BlockSize), 1, NDDisk::TWriteInstruction(0));
@@ -12971,21 +12969,31 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         const TString data = CaptureChunkWrite(chunkData, *raw->Get());
         // The header sector and the data sector of the record.
         UNIT_ASSERT_VALUES_EQUAL(data.size(), 2 * BlockSize);
-        NDDisk::TPersistentBufferHeader header;
-        NDDisk::TPersistentBufferSectorInfo location;
-        ui64 stamp = 0;
-        memcpy(&header, data.data(), sizeof(header));
-        memcpy(&location, data.data() + sizeof(NDDisk::TPersistentBufferHeader)
-            + sizeof(NDDisk::TPersistentBufferLsnRecordHeader), sizeof(location));
-        memcpy(&stamp, data.data() + BlockSize, sizeof(stamp));
-        const ui64 headerUniqueId = header.HeaderUniqueId;
-        const ui64 persistentBufferUniqueId = header.PersistentBufferUniqueId;
-        UNIT_ASSERT_VALUES_EQUAL(headerUniqueId, UniqueId);
-        UNIT_ASSERT(location.HasSignatureCorrection);
-        UNIT_ASSERT_VALUES_EQUAL(stamp, UniqueId & ~ui64(0xFF));
-        UNIT_ASSERT(persistentBufferUniqueId);
+        const ui32 headerChunkIdx = raw->Get()->ChunkIdx;
+        const ui32 headerOffset = raw->Get()->Offset;
         ctx.SendPDiskResponse(disk1, *raw, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
         AssertStatus(WaitFromDDisk<NDDisk::TEvWritePersistentBufferResult>(ctx), TReplyStatus::OK);
+
+        // Rewrite the record in the image the way a header with such a unique id was written.
+        ui64 persistentBufferUniqueId = 0;
+        {
+            char* sector = chunkData.at(headerChunkIdx).Detach() + headerOffset;
+            NDDisk::TPersistentBufferHeader header;
+            NDDisk::TPersistentBufferSectorInfo location;
+            memcpy(&header, sector, sizeof(header));
+            memcpy(&location, sector + LocationOffset, sizeof(location));
+            UNIT_ASSERT(header.Flags & NDDisk::TPersistentBufferHeader::CHECKSUMS_DISABLED);
+            persistentBufferUniqueId = header.PersistentBufferUniqueId;
+            header.HeaderUniqueId = UniqueId;
+            location.HasSignatureCorrection = 1;
+            memcpy(sector, &header, sizeof(header));
+            memcpy(sector + LocationOffset, &location, sizeof(location));
+            const ui64 stamp = UniqueId & ~ui64(0xFF);
+            char* dataSector = chunkData.at(static_cast<ui32>(location.ChunkIdx)).Detach()
+                + static_cast<ui32>(location.SectorIdx) * BlockSize;
+            memcpy(dataSector, &stamp, sizeof(stamp));
+        }
+        UNIT_ASSERT(persistentBufferUniqueId);
 
         const std::vector<ui32> persistentBufferChunks = GetPersistentBufferChunks(disk1);
         StopDDisk(ctx, disk1);
@@ -12998,6 +13006,48 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         AssertStatus(list, TReplyStatus::OK);
         UNIT_ASSERT_VALUES_EQUAL(list->Get()->Record.RecordsSize(), 1);
         UNIT_ASSERT_VALUES_EQUAL(list->Get()->Record.GetRecords(0).GetLsn(), 1u);
+    }
+
+    // The unique id of a header is stamped into its data sectors. A stamp that starts with the first
+    // signature byte is stored with that byte zeroed, which is also the stamp of the unique id 249 below
+    // it, so a stale header with that lower id would match the sector. Such an id is never handed out.
+    Y_UNIT_TEST(PersistentBufferSkipsUniqueIdWithSignatureByte) {
+        TTestContext ctx;
+        constexpr ui32 PDiskId = 178;
+        constexpr ui32 SlotId = 1;
+        constexpr ui64 TabletId = 178;
+        constexpr ui64 SkippedId = 0x100 | NDDisk::TPersistentBufferHeader::PersistentBufferHeaderSignature[0];
+
+        NDDisk::TPersistentBufferFormat format;
+        format.EnableChecksums = false;
+        const TDiskHandle disk = ctx.CreateDDisk(PDiskId, SlotId, format);
+        const NDDisk::TQueryCredentials creds = Connect(ctx, disk.PBServiceId, TabletId, 1);
+        UNIT_ASSERT(ctx.Runtime.WrapInActorContext(
+            ctx.Runtime.GetNode(NodeId)->ActorSystem->LookupLocalService(disk.PBServiceId), [&](IActor* actor) {
+                static_cast<NDDisk::TDDiskActor*>(actor)->NextPersistentBufferHeaderUniqueId = SkippedId;
+            }));
+
+        auto write = std::make_unique<NDDisk::TEvWritePersistentBuffer>(
+            creds, NDDisk::TBlockSelector(1, 0, BlockSize), 1, NDDisk::TWriteInstruction(0));
+        write->AddPayloadThenChecksum(TRope(MakeData('A', BlockSize)));
+        SendToDDisk(ctx, disk.PBServiceId, write.release());
+        auto raw = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(disk);
+        const TString data = raw->Get()->Data.ConvertToString();
+        // The header sector and the data sector of the record.
+        UNIT_ASSERT_VALUES_EQUAL(data.size(), 2 * BlockSize);
+        NDDisk::TPersistentBufferHeader header;
+        NDDisk::TPersistentBufferSectorInfo location;
+        ui64 stamp = 0;
+        memcpy(&header, data.data(), sizeof(header));
+        memcpy(&location, data.data() + sizeof(NDDisk::TPersistentBufferHeader)
+            + sizeof(NDDisk::TPersistentBufferLsnRecordHeader), sizeof(location));
+        memcpy(&stamp, data.data() + BlockSize, sizeof(stamp));
+        const ui64 headerUniqueId = header.HeaderUniqueId;
+        UNIT_ASSERT_VALUES_EQUAL(headerUniqueId, SkippedId + 1);
+        UNIT_ASSERT(!location.HasSignatureCorrection);
+        UNIT_ASSERT_VALUES_EQUAL(stamp, SkippedId + 1);
+        ctx.SendPDiskResponse(disk, *raw, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+        AssertStatus(WaitFromDDisk<NDDisk::TEvWritePersistentBufferResult>(ctx), TReplyStatus::OK);
     }
 
     // Only a record of a header without a checksum is dropped for sharing a data sector. Here such a record
