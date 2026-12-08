@@ -641,13 +641,21 @@ namespace NKikimr::NDDisk {
         return true;
     }
 
-    void TDDiskActor::DropPersistentBufferRecordsWithSharedSectors() {
-        absl::flat_hash_map<TPersistentBufferLocation, ui32> claims;
+    void TDDiskActor::DropUncheckedPersistentBufferRecordsWithSharedSectors() {
+        // A record that passed validation names only data sectors of owned chunks.
+        const auto dataSectorInfo = [this](const TPersistentBufferSectorInfo& sector) -> TPersistentBufferDataSectorInfo& {
+            const auto it = PersistentBufferDataSectorsInfo.find(static_cast<ui64>(sector.ChunkIdx));
+            Y_ABORT_UNLESS(it != PersistentBufferDataSectorsInfo.end() && sector.SectorIdx < it->second.size());
+            return it->second[sector.SectorIdx];
+        };
         for (const auto& [_, pb] : PersistentBuffers) {
             for (const auto& [__, record] : pb.Records) {
                 for (size_t i = 1; i < record.Sectors.size(); ++i) {
-                    const auto& sector = record.Sectors[i];
-                    ++claims[TPersistentBufferLocation{static_cast<ui32>(sector.ChunkIdx), static_cast<ui32>(sector.SectorIdx)}];
+                    auto& info = dataSectorInfo(record.Sectors[i]);
+                    // Two claims already make the sector shared.
+                    if (info.Claims < 2) {
+                        ++info.Claims;
+                    }
                 }
             }
         }
@@ -655,20 +663,22 @@ namespace NKikimr::NDDisk {
             const TPersistentBufferId& bufferId = item.first;
             TPersistentBuffer& buffer = item.second;
             std::erase_if(buffer.Records, [&](const auto& pair) {
-                for (size_t i = 1; i < pair.second.Sectors.size(); ++i) {
-                    const auto& sector = pair.second.Sectors[i];
-                    const ui32 chunkIdx = static_cast<ui32>(sector.ChunkIdx);
-                    const ui32 sectorIdx = static_cast<ui32>(sector.SectorIdx);
-                    if (claims.at(TPersistentBufferLocation{chunkIdx, sectorIdx}) > 1) {
-                        YDB_LOG_ERROR_COMP(NKikimrServices::BS_PERSISTENT_BUFFER, "TDDiskActor::StartRestorePersistentBuffer record shares a data sector with another location, record is dropped",
+                const TPersistentBuffer::TRecord& record = pair.second;
+                if (!record.ChecksumsDisabled) {
+                    return false;
+                }
+                for (size_t i = 1; i < record.Sectors.size(); ++i) {
+                    const auto& sector = record.Sectors[i];
+                    if (dataSectorInfo(sector).Claims > 1) {
+                        YDB_LOG_ERROR_COMP(NKikimrServices::BS_PERSISTENT_BUFFER, "TDDiskActor::StartRestorePersistentBuffer record without a checksum shares a data sector with another location, record is dropped",
                             {"marker", "BSPB"},
                             {"PBufferId", SelfId()},
                             {"tabletId", bufferId.TabletId},
                             {"generation", bufferId.Generation},
                             {"lsn", pair.first},
-                            {"chunkIdx", chunkIdx},
-                            {"sectorIdx", sectorIdx});
-                        buffer.Size -= pair.second.Size;
+                            {"chunkIdx", static_cast<ui32>(sector.ChunkIdx)},
+                            {"sectorIdx", static_cast<ui32>(sector.SectorIdx)});
+                        buffer.Size -= record.Size;
                         return true;
                     }
                 }
@@ -850,7 +860,6 @@ namespace NKikimr::NDDisk {
                 }
             }
             std::erase_if(PersistentBuffers, [](const auto& pb) { return pb.second.Records.empty(); });
-            PersistentBufferDataSectorsInfo.clear();
 
             PersistentBufferBarriersManager.RestoreBarriers(PersistentBuffers, PersistentBufferSpaceAllocator);
             UpdateRegisteredTabletsCounter();
@@ -870,7 +879,8 @@ namespace NKikimr::NDDisk {
                     Schedule(delay, new TEvPrivate::TEvProcessPersistentBufferRemoval(key));
                 }
             }
-            DropPersistentBufferRecordsWithSharedSectors();
+            DropUncheckedPersistentBufferRecordsWithSharedSectors();
+            PersistentBufferDataSectorsInfo.clear();
 
             // When BatchSize > 1, multiple records share the same header sector (Sectors[0]).
             // MarkOccupied must be called for that sector only once; subsequent records in the
