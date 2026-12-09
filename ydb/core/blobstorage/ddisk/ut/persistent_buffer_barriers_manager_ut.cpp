@@ -1132,12 +1132,12 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
             auto mgr = MakeManager();
             auto header = MakeBarrierHeader(recordIdx, /*recordLsn=*/1, /*checksumsDisabled=*/true);
             header.Barriers[0] = {100, 1, 5, 0};
-            // The header is still recognised as a barrier header, but it is not registered.
+            // The header is still recognised as a barrier header, but RestoreBarriers does not place it.
             UNIT_ASSERT_C(mgr.AddBarrier(&header.Header, 0, 1), recordIdx);
-            UNIT_ASSERT_VALUES_EQUAL_C(mgr.PersistentBufferBarriers.size(), 0, recordIdx);
             std::map<TPersistentBufferId, TPersistentBuffer> buffers;
             auto alloc = MakeAllocator();
             mgr.RestoreBarriers(buffers, alloc);
+            UNIT_ASSERT_VALUES_EQUAL_C(mgr.PersistentBufferBarriers.size(), 0, recordIdx);
             UNIT_ASSERT_C(!mgr.HasBarrier(100), recordIdx);
         }
     }
