@@ -1258,6 +1258,42 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         }
     }
 
+    // Of two copies without a checksum of a header at or above the bound the one with the larger
+    // RecordLsn is kept, whatever order restore finds them in.
+    Y_UNIT_TEST(RestoreBarriersPrefersNewerOfTwoUncheckedCopiesBeyondUncheckedBound) {
+        constexpr ui32 bound = TPersistentBufferBarriers::MaxHeadersWithoutChecksum;
+        constexpr ui32 olderSector = 1;
+        constexpr ui32 newerSector = 2;
+        for (bool newerFirst : {false, true}) {
+            auto mgr = MakeManager();
+            auto alloc = MakeAllocator(/*sectorsInChunk=*/16);
+            // With a header at index 0, bound - 1 indexes below bound have no header, so index bound is accepted.
+            auto first = MakeBarrierHeader(/*recordIdx=*/0, /*recordLsn=*/1, /*checksumsDisabled=*/true);
+            first.Barriers[0] = {1000, 1, 3, 0};
+            UNIT_ASSERT_C(mgr.AddBarrier(&first.Header, 0, 0), newerFirst);
+            auto older = MakeBarrierHeader(bound, /*recordLsn=*/1, /*checksumsDisabled=*/true);
+            older.Barriers[0] = {2000, 1, 5, 0};
+            auto newer = MakeBarrierHeader(bound, /*recordLsn=*/2, /*checksumsDisabled=*/true);
+            newer.Barriers[0] = {2000, 1, 7, 0};
+            if (newerFirst) {
+                UNIT_ASSERT_C(mgr.AddBarrier(&newer.Header, 0, newerSector), newerFirst);
+                UNIT_ASSERT_C(mgr.AddBarrier(&older.Header, 0, olderSector), newerFirst);
+            } else {
+                UNIT_ASSERT_C(mgr.AddBarrier(&older.Header, 0, olderSector), newerFirst);
+                UNIT_ASSERT_C(mgr.AddBarrier(&newer.Header, 0, newerSector), newerFirst);
+            }
+            std::map<TPersistentBufferId, TPersistentBuffer> buffers;
+            mgr.RestoreBarriers(buffers, alloc);
+            UNIT_ASSERT_VALUES_EQUAL_C(mgr.PersistentBufferBarriers.size(), bound + 1, newerFirst);
+            UNIT_ASSERT_VALUES_EQUAL_C(mgr.GetBarrier(1000).Lsn, 3, newerFirst);
+            UNIT_ASSERT_VALUES_EQUAL_C(mgr.GetBarrier(2000).Lsn, 7, newerFirst);
+            const auto& atBound = mgr.PersistentBufferBarriers[bound];
+            UNIT_ASSERT_VALUES_EQUAL_C(atBound.ChunkIdx, 0, newerFirst);
+            UNIT_ASSERT_VALUES_EQUAL_C(atBound.SectorIdx, newerSector, newerFirst);
+            UNIT_ASSERT_VALUES_EQUAL_C(atBound.Header.Header.RecordLsn, 2, newerFirst);
+        }
+    }
+
     // A header without a checksum is accepted when fewer than MaxHeadersWithoutChecksum indexes below its
     // RecordIdx have no barrier header on disk. Each such index costs an empty entry of 4 KiB, so this
     // bounds the memory a damaged RecordIdx can cost.

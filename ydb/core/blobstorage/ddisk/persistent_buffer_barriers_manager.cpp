@@ -300,9 +300,8 @@ namespace NKikimr::NDDisk {
             return false;
         }
         // Every barrier header that was written has a nonzero RecordLsn (it is incremented before the
-        // write); a zero one cannot replace anything and must not grow the table. Otherwise the table
-        // could end in an empty entry, whose positions RestoreBarriers lists as holes while
-        // FreeBarrierPosition (0 for an empty entry) also points into it, so a slot would be handed out twice.
+        // write); a zero one cannot replace anything and must not grow the table, so that the table never
+        // ends in an empty entry: the last entry is the header whose free tail FreeBarrierPosition hands out.
         // Such a header does not count as a header on disk for the rule of MaxHeadersWithoutChecksum either.
         if (header->RecordLsn == 0) {
             YDB_LOG_ERROR("TPersistentBufferBarriersManager::AddBarrier barrier header with zero RecordLsn is skipped",
