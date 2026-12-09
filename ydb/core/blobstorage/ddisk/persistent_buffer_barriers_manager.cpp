@@ -215,7 +215,6 @@ namespace NKikimr::NDDisk {
         PlaceUncheckedBarriersBeyondBound();
         for (ui32 pos = 0; pos < PersistentBufferBarriers.size(); pos++) {
             auto& b = PersistentBufferBarriers[pos];
-            const bool lastHeader = pos + 1 == PersistentBufferBarriers.size();
             // An empty entry below an accepted RecordIdx has no header on disk yet, so it has no sector to
             // mark. Its slots are all free and are listed below; a new registration writes the header (and
             // gives it a sector) on first use.
@@ -224,8 +223,12 @@ namespace NKikimr::NDDisk {
                 allocator.MarkOccupied(std::span<const TPersistentBufferSectorInfo>(&barrierSector, 1));
             }
             ui32 endPosition = TPersistentBufferBarriers::MaxBarriersPerHeader;
-            while (endPosition && !b.Header.Barriers[endPosition - 1].TabletId) {
-                --endPosition;
+            // The free tail of the last header is handed out through FreeBarrierPosition, so its scan stops
+            // after the last registration. In any other header every free slot is a hole.
+            if (pos + 1 == PersistentBufferBarriers.size()) {
+                while (endPosition && !b.Header.Barriers[endPosition - 1].TabletId) {
+                    --endPosition;
+                }
             }
             for (FreeBarrierPosition = 0; FreeBarrierPosition < endPosition; FreeBarrierPosition++) {
                 auto& barrier = b.Header.Barriers[FreeBarrierPosition];
@@ -283,13 +286,6 @@ namespace NKikimr::NDDisk {
                     } else {
                         AddBarrierHole({pos, FreeBarrierPosition});
                     }
-                }
-            }
-            // The free tail of the last header is handed out through FreeBarrierPosition. In any other
-            // header the slots after its last registration are free slots like the holes before it.
-            if (!lastHeader) {
-                for (ui32 position = TPersistentBufferBarriers::MaxBarriersPerHeader; position-- > endPosition; ) {
-                    AddBarrierHole({pos, position});
                 }
             }
         }
@@ -379,7 +375,7 @@ namespace NKikimr::NDDisk {
                     {"sectorIdx", barrier.SectorIdx});
             }
         }
-        std::map<ui32, TEraseBarrier>().swap(UncheckedBarriersBeyondBound);
+        UncheckedBarriersBeyondBound.clear();
     }
 
     bool TPersistentBufferBarriersManager::Compact(std::vector<ui64>& oldLsns, std::vector<ui64>& newLsns, TPersistentBufferFastErases& header) {

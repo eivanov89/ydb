@@ -1126,7 +1126,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
     // A barrier header read from disk (checksums disabled) whose RecordIdx leaves MaxHeadersWithoutChecksum
     // or more indexes below it without a header must not grow the barrier table: RecordIdx is used as a
     // vector index.
-    Y_UNIT_TEST(AddBarrierRejectsRecordIdxOutsideUncheckedBound) {
+    Y_UNIT_TEST(RestoreBarriersSkipsUncheckedRecordIdxWithoutHeadersBelow) {
         constexpr ui32 bound = TPersistentBufferBarriers::MaxHeadersWithoutChecksum;
         for (const ui32 recordIdx : {bound, bound + 1000, Max<ui32>() - 1, Max<ui32>()}) {
             auto mgr = MakeManager();
@@ -1518,13 +1518,15 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         UNIT_ASSERT(mgr.HasBarrier(101));
 
         // All slots of header 0 and position 1 of header 1.
-        UNIT_ASSERT_VALUES_EQUAL(mgr.PersistentBufferBarrierHoles.size(), TPersistentBufferBarriers::MaxBarriersPerHeader + 1);
+        std::set<std::pair<ui32, ui32>> expected{{1, 1}};
+        for (ui32 position = 0; position < TPersistentBufferBarriers::MaxBarriersPerHeader; ++position) {
+            expected.emplace(0, position);
+        }
         std::set<std::pair<ui32, ui32>> holes;
         for (const auto& hole : mgr.PersistentBufferBarrierHoles) {
             UNIT_ASSERT_C(holes.emplace(hole.BarrierIdx, hole.Position).second, hole.BarrierIdx << ":" << hole.Position);
-            UNIT_ASSERT_C(hole.BarrierIdx == 0 || hole.Position < 3, hole.BarrierIdx << ":" << hole.Position);
         }
-        UNIT_ASSERT(holes.contains(std::make_pair(1u, 1u)));
+        UNIT_ASSERT(holes == expected);
         UNIT_ASSERT_VALUES_EQUAL(mgr.FreeBarrierPosition, 3);
     }
 
