@@ -1530,6 +1530,32 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         UNIT_ASSERT_VALUES_EQUAL(mgr.FreeBarrierPosition, 3);
     }
 
+    // A last header without registrations, as left after every registration in it was removed, is all
+    // free tail: none of its slots is listed as a hole, and the next registration takes its slot 0.
+    Y_UNIT_TEST(RestoreBarriersKeepsSlotsOfEmptyLastHeaderOutOfHoles) {
+        auto header0 = MakeBarrierHeader(/*recordIdx=*/0, /*recordLsn=*/1, /*checksumsDisabled=*/true);
+        for (ui32 i = 0; i < TPersistentBufferBarriers::MaxBarriersPerHeader; ++i) {
+            header0.Barriers[i] = {100 + i, 1, 5, 0};
+        }
+        const auto header1 = MakeBarrierHeader(/*recordIdx=*/1, /*recordLsn=*/3, /*checksumsDisabled=*/true);
+        auto mgr = MakeManager();
+        auto alloc = MakeAllocator();
+        UNIT_ASSERT(mgr.AddBarrier(&header0.Header, 0, 1));
+        UNIT_ASSERT(mgr.AddBarrier(&header1.Header, 0, 2));
+        std::map<TPersistentBufferId, TPersistentBuffer> buffers;
+        mgr.RestoreBarriers(buffers, alloc);
+        UNIT_ASSERT(mgr.PersistentBufferBarrierHoles.empty());
+        UNIT_ASSERT_VALUES_EQUAL(mgr.FreeBarrierPosition, 0);
+
+        constexpr ui64 newTabletId = 100000;
+        UNIT_ASSERT(mgr.CanMoveBarrier(newTabletId));
+        mgr.MoveBarrier(newTabletId, 1, 1, MakeSector(0, 3));
+        const auto location = mgr.PersistentBufferBarriersLocation.at({newTabletId, 0});
+        UNIT_ASSERT_VALUES_EQUAL(location.BarrierIdx, 1);
+        UNIT_ASSERT_VALUES_EQUAL(location.Position, 0);
+        UNIT_ASSERT_VALUES_EQUAL(mgr.FreeBarrierPosition, 1);
+    }
+
     // LEB128 deltas of a compact erase record come from disk: a run of continuation bytes longer
     // than a ui64 can hold must be reported as malformed instead of shifting by >= 64 bits.
     Y_UNIT_TEST(UncompactRejectsOverlongLeb128Delta) {
