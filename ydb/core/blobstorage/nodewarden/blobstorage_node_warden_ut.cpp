@@ -4102,6 +4102,130 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         }
     };
 
+    Y_UNIT_TEST(LostPersistentBufferWriteReplyCanBeRetriedAfterRestart) {
+        using namespace NDDisk;
+        using TStatus = NKikimrBlobStorage::NDDisk::TReplyStatus;
+        using TPart = TDDiskActor::TEvPrivate::TEvWritePersistentBufferPart;
+        TRequestedPDiskRestartFixture f(/*useUring=*/false);
+        f.Connect(f.DDiskServiceId);
+        auto creds = f.Connect(f.PBService);
+        const auto lookup = [&](TActorId service) {
+            return f.Runtime.GetNode(f.NodeId)->ActorSystem->LookupLocalService(service);
+        };
+        const auto pdiskService = MakeBlobStoragePDiskID(f.NodeId, f.PDiskId);
+        const auto pdisk = lookup(pdiskService);
+        const auto originalPB = lookup(f.PBService);
+        UNIT_ASSERT(pdisk && originalPB);
+        const TBlockSelector selA(7, 4096, 4096), selB(9, 8192, 4096);
+        constexpr ui64 lsnA = 17, lsnB = 29;
+        constexpr ui64 cookieA = 101, cookieB = 102, cookieRetry = 103;
+        const auto write = [&](ui64 lsn, const TBlockSelector& selector, char value, ui64 cookie) {
+            auto bytes = TRcBuf::UninitializedPageAligned(selector.Size);
+            memset(bytes.GetDataMut(), value, selector.Size);
+            auto request = std::make_unique<TEvWritePersistentBuffer>(creds, selector, lsn, TWriteInstruction(0));
+            request->AddPayload(TRope(std::move(bytes)));
+            f.Send(f.PBService, request.release(), cookie);
+        };
+        const auto expectOK = [&](ui64 cookie) {
+            auto reply = f.Grab<TEvWritePersistentBufferResult>();
+            UNIT_ASSERT_VALUES_EQUAL(reply->Cookie, cookie);
+            UNIT_ASSERT_VALUES_EQUAL(reply->Sender, lookup(f.PBService));
+            UNIT_ASSERT_C(reply->Get()->Record.GetStatus() == TStatus::OK, reply->Get()->Record.DebugString());
+        };
+        write(lsnA, selA, 'A', cookieA);
+        expectOK(cookieA);
+        Cerr << "PB retry: caller observed A OK cookie=" << cookieA << Endl;
+
+        // B is the only write between A's reply and this gate. Match raw results to
+        // raw request cookies, then drop the client envelope at the dispatch boundary.
+        std::set<ui64> pendingRaw;
+        ui32 rawOK = 0, partsOK = 0;
+        bool dropped = false;
+        {
+            Y_DEFER { f.Runtime.FilterFunction = {}; };
+            f.Runtime.FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+                const auto type = ev->GetTypeRewrite();
+                if (type == NPDisk::TEvChunkWriteRaw::EventType && ev->Sender == originalPB) {
+                    UNIT_ASSERT(pendingRaw.insert(ev->Cookie).second);
+                } else if (type == NPDisk::TEvChunkWriteRawResult::EventType && ev->Recipient == originalPB) {
+                    UNIT_ASSERT_VALUES_EQUAL(pendingRaw.erase(ev->Cookie), 1u);
+                    UNIT_ASSERT_VALUES_EQUAL(ev->Get<NPDisk::TEvChunkWriteRawResult>()->Status, NKikimrProto::OK);
+                    ++rawOK;
+                } else if (type == TPart::EventType && ev->Recipient == originalPB) {
+                    UNIT_ASSERT(ev->Get<TPart>()->Status == TStatus::OK);
+                    UNIT_ASSERT(!ev->Get<TPart>()->IsErase);
+                    ++partsOK;
+                } else if (type == TEvWritePersistentBufferResult::EventType && ev->Recipient == f.Edge) {
+                    UNIT_ASSERT_VALUES_EQUAL(ev->Sender, originalPB);
+                    UNIT_ASSERT_VALUES_EQUAL(ev->Cookie, cookieB);
+                    UNIT_ASSERT(ev->Get<TEvWritePersistentBufferResult>()->Record.GetStatus() == TStatus::OK);
+                    UNIT_ASSERT(pendingRaw.empty() && rawOK && rawOK == partsOK);
+                    dropped = true;
+                    return false;
+                }
+                return true;
+            };
+            write(lsnB, selB, 'B', cookieB);
+            f.Runtime.Sim([&] { return !dropped; });
+        }
+        Cerr << "PB retry: B raw OK=" << rawOK << " part OK=" << partsOK
+            << ", discarded B OK cookie=" << cookieB << " before client delivery" << Endl;
+        const auto restartAndReconnect = [&] {
+            const auto previous = lookup(f.PBService);
+            f.RestartDDisk();
+            f.Runtime.Sim([&] {
+                const auto next = lookup(f.PBService);
+                if (!next || next == previous) {
+                    return true;
+                }
+                bool ready = false;
+                UNIT_ASSERT(f.Runtime.WrapInActorContext(next, [&](IActor* actor) {
+                    auto& pb = *static_cast<TDDiskActor*>(actor);
+                    ready = pb.PersistentBufferReady;
+                    UNIT_ASSERT(pb.PersistentBufferFormat.EnableChecksums);
+                }));
+                return !ready;
+            });
+            UNIT_ASSERT(!f.IsActorAlive(previous));
+            UNIT_ASSERT_VALUES_EQUAL(lookup(pdiskService), pdisk);
+            creds = f.Connect(f.PBService, /*registerBuffer=*/false);
+        };
+        const auto checkRecords = [&] {
+            f.Send(f.PBService, new TEvListPersistentBuffer(creds));
+            auto list = f.Grab<TEvListPersistentBufferResult>();
+            UNIT_ASSERT_C(list->Get()->Record.GetStatus() == TStatus::OK, list->Get()->Record.DebugString());
+            std::map<ui64, TBlockSelector> remaining{{lsnA, selA}, {lsnB, selB}};
+            for (const auto& entry : list->Get()->Record.GetRecords()) {
+                auto it = remaining.find(entry.GetLsn());
+                UNIT_ASSERT_C(it != remaining.end(), "unexpected or duplicate LSN " << entry.GetLsn());
+                UNIT_ASSERT_VALUES_EQUAL(entry.GetGeneration(), creds.Generation);
+                UNIT_ASSERT_VALUES_EQUAL(entry.GetSelector().GetVChunkIndex(), it->second.VChunkIndex);
+                UNIT_ASSERT_VALUES_EQUAL(entry.GetSelector().GetOffsetInBytes(), it->second.OffsetInBytes);
+                UNIT_ASSERT_VALUES_EQUAL(entry.GetSelector().GetSize(), it->second.Size);
+                remaining.erase(it);
+            }
+            UNIT_ASSERT(remaining.empty());
+            const auto read = [&](ui64 lsn, const TBlockSelector& selector, char expected) {
+                f.Send(f.PBService, new TEvReadPersistentBuffer(creds, selector, lsn, creds.Generation, {true}));
+                auto reply = f.Grab<TEvReadPersistentBufferResult>();
+                UNIT_ASSERT_C(reply->Get()->Record.GetStatus() == TStatus::OK, reply->Get()->Record.DebugString());
+                UNIT_ASSERT_VALUES_EQUAL(reply->Get()->GetPayload(0).ConvertToString(), TString(selector.Size, expected));
+            };
+            read(lsnA, selA, 'A');
+            read(lsnB, selB, 'B');
+        };
+        restartAndReconnect();
+        checkRecords();
+        Cerr << "PB retry: before retry, exact list and full cold reads of A and B" << Endl;
+        write(lsnB, selB, 'B', cookieRetry);
+        expectOK(cookieRetry);
+        checkRecords();
+        Cerr << "PB retry: caller observed retry OK cookie=" << cookieRetry << ", exact list and reads" << Endl;
+        restartAndReconnect();
+        checkRecords();
+        Cerr << "PB retry: final restart, exact list and full cold reads of A and B" << Endl;
+    }
+
     Y_UNIT_TEST(RequestedPDiskRestartFixtureRegistersPersistentBufferWithFallback) {
         TRequestedPDiskRestartFixture fixture(false);
         fixture.Connect(fixture.DDiskServiceId);
