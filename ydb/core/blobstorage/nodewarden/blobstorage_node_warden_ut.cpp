@@ -3928,7 +3928,9 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
                 if (!nodeWardenConfig->PBufferConfig) {
                     nodeWardenConfig->PBufferConfig.emplace();
                 }
-                nodeWardenConfig->PBufferConfig->SetEnableWritesBatching(false);
+                if (!nodeWardenConfig->PBufferConfig->HasEnableWritesBatching()) {
+                    nodeWardenConfig->PBufferConfig->SetEnableWritesBatching(false);
+                }
                 nodeWardenConfig->PBufferConfig->SetMaxInMemoryCache(0);
                 nodeWardenConfig->FeatureFlags->SetEnableSmallDiskOptimization(true);
                 nodeWardenConfig->PDiskKey = {.Keys = {NPDisk::YdbDefaultPDiskSequence}, .IsInitialized = true};
@@ -4029,8 +4031,9 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         std::atomic<ui32> Admissions{0};
         TManualEvent FirstCallback, SecondCallback, ReleaseFirst, ReleaseSecond;
 
-        TRequestedPDiskRestartFixture(bool useUring = true)
-            : TDDiskLifecycleTestSetup(true, useUring)
+        TRequestedPDiskRestartFixture(bool useUring = true,
+                std::optional<NYdb::NBS::NProto::TPBufferConfig> pbConfig = std::nullopt)
+            : TDDiskLifecycleTestSetup(true, useUring, std::move(pbConfig))
             , Edge(Runtime.AllocateEdgeActor(NodeId))
             , PBService(MakeBlobStoragePersistentBufferId(NodeId, PDiskId, VDiskSlotId))
         {
@@ -4293,6 +4296,186 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             UNIT_ASSERT_VALUES_EQUAL(permissions, 1);
         }
     };
+
+    void CheckExactEraseAcrossRestart(bool checksums, bool packed) {
+        using namespace NDDisk;
+        using TStatus = NKikimrBlobStorage::NDDisk::TReplyStatus;
+        NYdb::NBS::NProto::TPBufferConfig config;
+        config.SetInitChunks(1);
+        config.SetMaxChunks(1);
+        config.SetEnableFastErases(false);
+        config.SetEnableChecksums(checksums);
+        config.SetEnableWritesBatching(packed);
+        TRequestedPDiskRestartFixture f(/*useUring=*/false, config);
+        f.Connect(f.DDiskServiceId);
+        auto creds = f.Connect(f.PBService);
+        const auto lookup = [&](TActorId service) {
+            return f.Runtime.GetNode(f.NodeId)->ActorSystem->LookupLocalService(service);
+        };
+        const auto pdiskService = MakeBlobStoragePDiskID(f.NodeId, f.PDiskId);
+        const auto pdisk = lookup(pdiskService);
+        struct TRecord {
+            ui64 Lsn;
+            TBlockSelector Selector;
+            TString Payload;
+        };
+        const TRecord trigger{5, {2, 0, 4096}, TString(4096, 'G')};
+        const TRecord a{17, {7, 4096, 4096}, TString(4096, 'A')};
+        const TRecord b{29, {9, 8192, 8192}, TString(4096, 'B') + TString(4096, 'b')};
+        const TRecord c{41, {4, 12288, 4096}, TString(4096, 'C')};
+
+        const auto write = [&](const TRecord& r) {
+            auto bytes = TRcBuf::UninitializedPageAligned(r.Selector.Size);
+            memcpy(bytes.GetDataMut(), r.Payload.data(), r.Payload.size());
+            auto request = std::make_unique<TEvWritePersistentBuffer>(creds, r.Selector, r.Lsn, TWriteInstruction(0));
+            request->AddPayload(TRope(std::move(bytes)));
+            f.Send(f.PBService, request.release(), r.Lsn);
+        };
+        const auto awaitWrites = [&](std::set<ui64> cookies) {
+            while (!cookies.empty()) {
+                auto reply = f.Grab<TEvWritePersistentBufferResult>();
+                UNIT_ASSERT_C(reply->Get()->Record.GetStatus() == TStatus::OK, reply->Get()->Record.DebugString());
+                UNIT_ASSERT_VALUES_EQUAL(cookies.erase(reply->Cookie), 1u);
+            }
+        };
+        if (packed) {
+            // Keep a real write in flight until both sibling requests have been enqueued.
+            std::unique_ptr<IEventHandle> held;
+            const auto originalPB = lookup(f.PBService);
+            {
+                Y_DEFER { f.Runtime.FilterFunction = {}; };
+                using TPart = TDDiskActor::TEvPrivate::TEvWritePersistentBufferPart;
+                f.Runtime.FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+                    if (ev->GetTypeRewrite() == TPart::EventType && ev->Recipient == originalPB) {
+                        UNIT_ASSERT(ev->Get<TPart>()->Status == TStatus::OK);
+                        held = std::move(ev);
+                        return false;
+                    }
+                    return true;
+                };
+                write(trigger);
+                f.Runtime.Sim([&] { return !held; });
+            }
+            write(a);
+            write(b);
+            f.Runtime.Send(std::move(held), f.NodeId);
+            awaitWrites({trigger.Lsn, a.Lsn, b.Lsn});
+        } else {
+            write(a);
+            awaitWrites({a.Lsn});
+            write(b);
+            awaitWrites({b.Lsn});
+        }
+
+        using TAddress = std::pair<ui32, ui32>;
+        const auto sectors = [&](ui64 lsn) {
+            std::vector<TAddress> locations;
+            UNIT_ASSERT(f.Runtime.WrapInActorContext(lookup(f.PBService), [&](IActor* actor) {
+                const auto& pb = *static_cast<TDDiskActor*>(actor);
+                const auto& r = pb.PersistentBuffers.at({901, 1, 0}).Records.at(lsn);
+                UNIT_ASSERT_VALUES_EQUAL(r.ChecksumsDisabled, !checksums);
+                for (const auto& sector : r.Sectors) {
+                    locations.emplace_back(sector.ChunkIdx, sector.SectorIdx);
+                }
+            }));
+            return locations;
+        };
+        const auto oldA = sectors(a.Lsn);
+        const auto oldB = sectors(b.Lsn);
+        UNIT_ASSERT_VALUES_EQUAL(oldA.size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(oldB.size(), 3u);
+        UNIT_ASSERT_VALUES_EQUAL(oldA.front() == oldB.front(), packed);
+        UNIT_ASSERT(oldA.back() != oldB[1] && oldA.back() != oldB[2]);
+        constexpr ui64 eraseCookie = 103;
+        f.Send(f.PBService, new TEvBatchErasePersistentBuffer(creds, {{b.Lsn, creds.Generation}}), eraseCookie);
+        auto erase = f.Grab<TEvErasePersistentBufferResult>();
+        UNIT_ASSERT_VALUES_EQUAL(erase->Cookie, eraseCookie);
+        UNIT_ASSERT_C(erase->Get()->Record.GetStatus() == TStatus::OK, erase->Get()->Record.DebugString());
+        Cerr << "PB exact erase: sums=" << checksums << " packed=" << packed
+            << " writes OK, erase OK for LSN " << b.Lsn << " before restart" << Endl;
+
+        const auto restart = [&] {
+            const auto previous = lookup(f.PBService);
+            f.RestartDDisk();
+            f.Runtime.Sim([&] {
+                const auto next = lookup(f.PBService);
+                if (!next || next == previous) {
+                    return true;
+                }
+                bool ready = false;
+                UNIT_ASSERT(f.Runtime.WrapInActorContext(next, [&](IActor* actor) {
+                    ready = static_cast<TDDiskActor*>(actor)->PersistentBufferReady;
+                }));
+                return !ready;
+            });
+            UNIT_ASSERT(!f.IsActorAlive(previous));
+            UNIT_ASSERT_VALUES_EQUAL(lookup(pdiskService), pdisk);
+            creds = f.Connect(f.PBService, /*registerBuffer=*/false);
+        };
+        std::map<ui64, const TRecord*> survivors{{a.Lsn, &a}};
+        if (packed) {
+            survivors.emplace(trigger.Lsn, &trigger);
+        }
+        const auto checkRecovered = [&] {
+            f.Send(f.PBService, new TEvListPersistentBuffer(creds));
+            auto list = f.Grab<TEvListPersistentBufferResult>();
+            UNIT_ASSERT_C(list->Get()->Record.GetStatus() == TStatus::OK, list->Get()->Record.DebugString());
+            auto expected = survivors;
+            for (const auto& entry : list->Get()->Record.GetRecords()) {
+                auto it = expected.find(entry.GetLsn());
+                UNIT_ASSERT_C(it != expected.end(), "unexpected or duplicate LSN " << entry.GetLsn());
+                const auto& selector = it->second->Selector;
+                UNIT_ASSERT_VALUES_EQUAL(entry.GetGeneration(), creds.Generation);
+                UNIT_ASSERT_VALUES_EQUAL(entry.GetSelector().GetVChunkIndex(), selector.VChunkIndex);
+                UNIT_ASSERT_VALUES_EQUAL(entry.GetSelector().GetOffsetInBytes(), selector.OffsetInBytes);
+                UNIT_ASSERT_VALUES_EQUAL(entry.GetSelector().GetSize(), selector.Size);
+                expected.erase(it);
+            }
+            UNIT_ASSERT(expected.empty());
+            const auto read = [&](const TRecord& r) {
+                f.Send(f.PBService, new TEvReadPersistentBuffer(creds, r.Selector, r.Lsn, creds.Generation, {true}));
+                return f.Grab<TEvReadPersistentBufferResult>();
+            };
+            UNIT_ASSERT(read(b)->Get()->Record.GetStatus() == TStatus::MISSING_RECORD);
+            for (const auto& [lsn, r] : survivors) {
+                auto reply = read(*r);
+                UNIT_ASSERT_C(reply->Get()->Record.GetStatus() == TStatus::OK, reply->Get()->Record.DebugString());
+                UNIT_ASSERT_VALUES_EQUAL(reply->Get()->GetPayload(0).ConvertToString(), r->Payload);
+            }
+            Cerr << "PB exact erase: original registration, exact list and full cold reads for "
+                << survivors.size() << " survivors; B MISSING_RECORD" << Endl;
+        };
+        restart();
+        checkRecovered();
+        if (packed) {
+            UNIT_ASSERT(sectors(a.Lsn) == oldA);
+            write(c);
+            awaitWrites({c.Lsn});
+            const auto newC = sectors(c.Lsn);
+            UNIT_ASSERT_VALUES_EQUAL(newC.size(), 2u);
+            const auto reused = newC.back();
+            UNIT_ASSERT_C(reused == oldB[1] || reused == oldB[2], "C data did not reuse a B data sector");
+            UNIT_ASSERT(reused != oldA.front() && reused != oldA.back());
+            Cerr << "PB exact erase: shared header=" << oldA.front().first << "/" << oldA.front().second
+                << ", former B data now C data=" << reused.first << "/" << reused.second << Endl;
+            survivors.emplace(c.Lsn, &c);
+            restart();
+            checkRecovered();
+            UNIT_ASSERT(sectors(c.Lsn) == newC);
+        }
+    }
+
+    Y_UNIT_TEST(ExactEraseSurvivesSlotRestart) {
+        for (bool checksums : {true, false}) {
+            CheckExactEraseAcrossRestart(checksums, false);
+        }
+    }
+
+    Y_UNIT_TEST(ExactEraseSurvivesSlotRestartWithPackedSiblingAndReuse) {
+        for (bool checksums : {true, false}) {
+            CheckExactEraseAcrossRestart(checksums, true);
+        }
+    }
 
     Y_UNIT_TEST(RequestedPDiskRestartFixtureRegistersPersistentBufferWithFallback) {
         TRequestedPDiskRestartFixture fixture(false);
