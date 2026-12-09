@@ -4102,6 +4102,146 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         }
     };
 
+    Y_UNIT_TEST(InterruptedPersistentBufferReplayRecoversBothAcknowledgedRecords) {
+        using namespace NDDisk;
+        using TStatus = NKikimrBlobStorage::NDDisk::TReplyStatus;
+        using TPrivate = TDDiskActor::TEvPrivate;
+        TRequestedPDiskRestartFixture f(/*useUring=*/false);
+        f.Connect(f.DDiskServiceId);
+        auto creds = f.Connect(f.PBService);
+        const auto lookup = [&](TActorId service) {
+            return f.Runtime.GetNode(f.NodeId)->ActorSystem->LookupLocalService(service);
+        };
+        const auto pdiskService = MakeBlobStoragePDiskID(f.NodeId, f.PDiskId);
+        const auto pdisk = lookup(pdiskService);
+        const auto original = lookup(f.PBService);
+        UNIT_ASSERT(pdisk && original);
+        const TPersistentBufferId bufferId{901, 1, 0};
+        const TBlockSelector selA(7, 4096, 4096), selB(9, 8192, 4096);
+        constexpr ui64 lsnA = 17, lsnB = 29;
+        const auto write = [&](ui64 lsn, const TBlockSelector& selector, char value) {
+            auto bytes = TRcBuf::UninitializedPageAligned(selector.Size);
+            memset(bytes.GetDataMut(), value, selector.Size);
+            auto req = std::make_unique<TEvWritePersistentBuffer>(creds, selector, lsn, TWriteInstruction(0));
+            req->AddPayload(TRope(std::move(bytes)));
+            f.Send(f.PBService, req.release(), lsn);
+            auto reply = f.Grab<TEvWritePersistentBufferResult>();
+            UNIT_ASSERT_VALUES_EQUAL(reply->Cookie, lsn);
+            UNIT_ASSERT_C(reply->Get()->Record.GetStatus() == TStatus::OK, reply->Get()->Record.DebugString());
+        };
+        write(lsnA, selA, 'A');
+        write(lsnB, selB, 'B');
+        ui32 headerChunkA = 0;
+        UNIT_ASSERT(f.Runtime.WrapInActorContext(original, [&](IActor* actor) {
+            const auto& pb = *static_cast<TDDiskActor*>(actor);
+            headerChunkA = pb.PersistentBuffers.at(bufferId).Records.at(lsnA).Sectors.front().ChunkIdx;
+            UNIT_ASSERT_GT(pb.PersistentBufferSpaceAllocator.OwnedChunks.size(), 1u);
+        }));
+        Cerr << "PB replay: both write OKs observed before first slot restart" << Endl;
+
+        TActorId middle;
+        std::unique_ptr<IEventHandle> heldRestore, heldStop;
+        bool interceptRestore = true, interceptStop = false, middlePoisoned = false, middleGone = false;
+        f.Runtime.FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            const auto type = ev->GetTypeRewrite();
+            if (interceptRestore && type == TPrivate::EvReadPersistentBufferPart && ev->Recipient != original) {
+                const auto* part = ev->Get<TPrivate::TEvReadPersistentBufferPart>();
+                if (part->IsRestore && part->PartCookie != headerChunkA) {
+                    UNIT_ASSERT(part->Status == TStatus::OK);
+                    middle = ev->Recipient;
+                    heldRestore = std::move(ev);
+                    interceptRestore = false;
+                    return false;
+                }
+            }
+            if (interceptStop && type == TEvents::TSystem::Poison && ev->Recipient == middle) {
+                middlePoisoned = true;
+            }
+            if (interceptStop && type == TPrivate::EvCompleteStop && ev->Recipient == middle) {
+                heldStop = std::move(ev);
+                interceptStop = false;
+                return false;
+            }
+            if (type == TEvents::TEvGone::EventType && ev->Sender == middle) {
+                middleGone = true;
+            }
+            return true;
+        };
+        Y_DEFER { f.Runtime.FilterFunction = {}; };
+        f.RestartDDisk();
+        f.Runtime.Sim([&] { return !heldRestore; });
+        UNIT_ASSERT_VALUES_EQUAL(lookup(f.PBService), middle);
+        const auto restoreCount = [&] {
+            ui32 count = 0;
+            UNIT_ASSERT(f.Runtime.WrapInActorContext(middle, [&](IActor* actor) {
+                const auto& pb = *static_cast<TDDiskActor*>(actor);
+                UNIT_ASSERT(!pb.PersistentBufferReady);
+                count = pb.PersistentBufferRestoreChunksInflight;
+            }));
+            return count;
+        };
+        f.Runtime.Sim([&] { return restoreCount() != 1; });
+        UNIT_ASSERT(f.Runtime.WrapInActorContext(middle, [&](IActor* actor) {
+            const auto& pb = *static_cast<TDDiskActor*>(actor);
+            UNIT_ASSERT(pb.PersistentBuffers.at(bufferId).Records.contains(lsnA));
+        }));
+        Cerr << "PB replay: middle PB staged A, one healthy chunk result held, ready=false" << Endl;
+
+        interceptStop = true;
+        f.RestartDDisk();
+        f.Runtime.Sim([&] { return !heldStop; });
+        UNIT_ASSERT(middlePoisoned);
+        UNIT_ASSERT_VALUES_EQUAL(restoreCount(), 1u);
+        UNIT_ASSERT(!middleGone);
+        // Keep the stopping actor alive for the delayed successful result. Its restore
+        // handler must consume the last cookie without finalizing or publishing readiness.
+        f.Runtime.Send(std::move(heldRestore), f.NodeId);
+        f.Runtime.Sim([&] { return restoreCount() != 0; });
+        Cerr << "PB replay: stopping PB consumed last result, ready=false" << Endl;
+        f.Runtime.Send(std::move(heldStop), f.NodeId);
+        f.Runtime.Sim([&] { return !middleGone; });
+        UNIT_ASSERT(!f.IsActorAlive(middle));
+        Cerr << "PB replay: interrupted incarnation Gone before readiness" << Endl;
+
+        f.Runtime.Sim([&] {
+            const auto current = lookup(f.PBService);
+            return !current || current == middle || current == original;
+        });
+        const auto finalPB = lookup(f.PBService);
+        f.Runtime.Sim([&] {
+            bool ready = false;
+            UNIT_ASSERT(f.Runtime.WrapInActorContext(finalPB, [&](IActor* actor) {
+                ready = static_cast<TDDiskActor*>(actor)->PersistentBufferReady;
+            }));
+            return !ready;
+        });
+        UNIT_ASSERT_VALUES_EQUAL(lookup(pdiskService), pdisk);
+        creds = f.Connect(f.PBService, /*registerBuffer=*/false);
+        f.Send(f.PBService, new TEvListPersistentBuffer(creds));
+        auto list = f.Grab<TEvListPersistentBufferResult>();
+        UNIT_ASSERT_C(list->Get()->Record.GetStatus() == TStatus::OK, list->Get()->Record.DebugString());
+        std::map<ui64, TBlockSelector> expected{{lsnA, selA}, {lsnB, selB}};
+        for (const auto& record : list->Get()->Record.GetRecords()) {
+            auto it = expected.find(record.GetLsn());
+            UNIT_ASSERT_C(it != expected.end(), "unexpected or duplicate LSN " << record.GetLsn());
+            UNIT_ASSERT_VALUES_EQUAL(record.GetGeneration(), bufferId.Generation);
+            UNIT_ASSERT_VALUES_EQUAL(record.GetSelector().GetVChunkIndex(), it->second.VChunkIndex);
+            UNIT_ASSERT_VALUES_EQUAL(record.GetSelector().GetOffsetInBytes(), it->second.OffsetInBytes);
+            UNIT_ASSERT_VALUES_EQUAL(record.GetSelector().GetSize(), it->second.Size);
+            expected.erase(it);
+        }
+        UNIT_ASSERT(expected.empty());
+        const auto read = [&](ui64 lsn, const TBlockSelector& selector, char value) {
+            f.Send(f.PBService, new TEvReadPersistentBuffer(creds, selector, lsn, creds.Generation, {true}));
+            auto reply = f.Grab<TEvReadPersistentBufferResult>();
+            UNIT_ASSERT_C(reply->Get()->Record.GetStatus() == TStatus::OK, reply->Get()->Record.DebugString());
+            UNIT_ASSERT_VALUES_EQUAL(reply->Get()->GetPayload(0).ConvertToString(), TString(selector.Size, value));
+        };
+        read(lsnA, selA, 'A');
+        read(lsnB, selB, 'B');
+        Cerr << "PB replay: same PDisk, original registration, exact list, A and B cold reads matched" << Endl;
+    }
+
     Y_UNIT_TEST(RequestedPDiskRestartFixtureRegistersPersistentBufferWithFallback) {
         TRequestedPDiskRestartFixture fixture(false);
         fixture.Connect(fixture.DDiskServiceId);
