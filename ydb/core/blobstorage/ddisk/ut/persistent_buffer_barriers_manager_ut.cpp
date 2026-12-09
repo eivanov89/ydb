@@ -1123,8 +1123,9 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
             "Barrier LSN must match the winning (higher-generation) record");
     }
 
-    // A barrier header read from disk (checksums disabled) must not be able to grow the barrier
-    // table past the format bound MaxHeadersWithoutChecksum: RecordIdx is used as a vector index.
+    // A barrier header read from disk (checksums disabled) whose RecordIdx leaves MaxHeadersWithoutChecksum
+    // or more indexes below it without a header must not grow the barrier table: RecordIdx is used as a
+    // vector index.
     Y_UNIT_TEST(AddBarrierRejectsRecordIdxOutsideUncheckedBound) {
         constexpr ui32 bound = TPersistentBufferBarriers::MaxHeadersWithoutChecksum;
         for (const ui32 recordIdx : {bound, bound + 1000, Max<ui32>() - 1, Max<ui32>()}) {
@@ -1157,8 +1158,8 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         UNIT_ASSERT(MakeManager(/*barriersLimit=*/1).CanMoveBarrier(100));
     }
 
-    // The last RecordIdx accepted without a checksum is MaxHeadersWithoutChecksum - 1, whatever the
-    // configured limit is.
+    // MaxHeadersWithoutChecksum - 1 is the last RecordIdx accepted without a checksum regardless of the
+    // other headers on disk and of the configured limit.
     Y_UNIT_TEST(AddBarrierAcceptsLastRecordIdxInsideUncheckedBound) {
         constexpr ui32 lastIdx = TPersistentBufferBarriers::MaxHeadersWithoutChecksum - 1;
         auto mgr = MakeManager();

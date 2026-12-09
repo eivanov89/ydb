@@ -55,9 +55,11 @@ namespace NKikimr::NDDisk {
     struct TPersistentBufferBarriers {
         static constexpr ui32 MaxBarriersPerHeader = (DataAlignment - sizeof(TPersistentBufferHeader)) / sizeof(TPersistentBufferBarrierRecord);
         // A format constant, not a setting. Restore accepts a barrier header that has no checksum only
-        // when its RecordIdx is below this bound, so a damaged RecordIdx can grow the barrier table to at
-        // most 4096 entries of 4 KiB, and whether a header is accepted never depends on the configuration.
-        // A header at or above this bound is always written with a checksum.
+        // when fewer than this many indexes below its RecordIdx have no barrier header on disk. The table
+        // is dense when written, so intact headers pass at any index, while a damaged RecordIdx makes
+        // restore create fewer than this many empty entries of 4 KiB. Whether a header is accepted never
+        // depends on the configuration. A header whose RecordIdx is at or above this bound is always
+        // written with a checksum.
         static constexpr ui32 MaxHeadersWithoutChecksum = 4096;
 
         TPersistentBufferHeader Header;

@@ -2305,11 +2305,12 @@ namespace NKikimr::NDDisk {
         auto headerData = TRcBuf::UninitializedPageAligned(SectorSize);
         barrier.Header.Header.Checksum = 0;
         // Every barrier header written here must be accepted by restore under any MaxBarriersLimit and
-        // EnableChecksums of the next start. Restore accepts a header without a checksum only below
-        // MaxHeadersWithoutChecksum, so a header at or above it gets a checksum even while checksums are
-        // disabled. A header with CHECKSUMS_DISABLED is restored as unchecked and its nonzero checksum would
-        // be a mismatch, so the flag, which the in-memory copy keeps from an unchecked header found by
-        // restore, is cleared whenever a checksum is written.
+        // EnableChecksums of the next start. Restore accepts a header without a checksum at or above
+        // MaxHeadersWithoutChecksum only when the indexes below it have headers on disk, which a write
+        // cannot guarantee for the next start, so a header at or above the bound gets a checksum even while
+        // checksums are disabled. A header with CHECKSUMS_DISABLED is restored as unchecked and its nonzero
+        // checksum would be a mismatch, so the flag, which the in-memory copy keeps from an unchecked header
+        // found by restore, is cleared whenever a checksum is written.
         const bool withChecksum = PersistentBufferFormat.EnableChecksums
             || barrier.Header.Header.RecordIdx >= TPersistentBufferBarriers::MaxHeadersWithoutChecksum;
         if (withChecksum) {

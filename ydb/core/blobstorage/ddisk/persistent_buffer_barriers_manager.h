@@ -82,6 +82,10 @@ namespace NKikimr::NDDisk {
         std::unordered_map<TTabletKey, TErase> Erases;
 
         std::vector<TEraseBarrier> PersistentBufferBarriers;
+        // Headers without a checksum whose RecordIdx is at or above MaxHeadersWithoutChecksum, by RecordIdx,
+        // the newest copy of each. AddBarrier keeps them here; RestoreBarriers, which knows every header on
+        // disk, places or skips them.
+        std::map<ui32, TEraseBarrier> UncheckedBarriersBeyondBound;
         std::unordered_map<TTabletKey, TBarrierLocation> PersistentBufferBarriersLocation;
 
         std::vector<TBarrierLocation> PersistentBufferBarrierHoles;
@@ -103,8 +107,8 @@ namespace NKikimr::NDDisk {
         // releasing the old sector. Keep the header (even if empty) to supersede older copies.
         std::tuple<ui32, ui32, TEraseBarrier&> RemoveBarrier(ui64 tabletId, const TPersistentBufferSectorInfo& newSector, ui8 directBlockGroupIndex = 0);
         void RestoreBarriers(std::map<TPersistentBufferId, TPersistentBuffer> &persistentBuffers, TPersistentBufferSpaceAllocator& allocator);
-        // Returns true when the header is a barrier header, whether it was registered or rejected as
-        // corrupted; false when it is not a barrier header.
+        // Returns true when the header is a barrier header, whether it was registered, kept for
+        // RestoreBarriers to decide or rejected as corrupted; false when it is not a barrier header.
         bool AddBarrier(const TPersistentBufferHeader* header, ui32 chunkIdx, ui32 sectorIdx);
 
         bool Compact(std::vector<ui64>& oldLsns, std::vector<ui64>& newLsns, TPersistentBufferFastErases& header);
@@ -133,5 +137,12 @@ namespace NKikimr::NDDisk {
         // header whose index is below BarriersLimit. CanMoveBarrier and MoveBarrier share it, so a new key
         // is placed exactly where CanMoveBarrier found room.
         ENewBarrierSlot FindNewBarrierSlot() const;
+
+        // Puts a header found on disk into the table unless the table has a newer copy of it. Entries
+        // below it that have no header yet are created empty, without a sector.
+        void PlaceBarrier(const TEraseBarrier& barrier);
+        // Places the headers of UncheckedBarriersBeyondBound that pass the rule of MaxHeadersWithoutChecksum
+        // and skips the others.
+        void PlaceUncheckedBarriersBeyondBound();
     };
 }

@@ -212,17 +212,16 @@ namespace NKikimr::NDDisk {
     }
 
     void TPersistentBufferBarriersManager::RestoreBarriers(std::map<TPersistentBufferId, TPersistentBuffer> &persistentBuffers, TPersistentBufferSpaceAllocator& allocator) {
+        PlaceUncheckedBarriersBeyondBound();
         for (ui32 pos = 0; pos < PersistentBufferBarriers.size(); pos++) {
             auto& b = PersistentBufferBarriers[pos];
+            const bool lastHeader = pos + 1 == PersistentBufferBarriers.size();
+            // An empty entry below an accepted RecordIdx has no header on disk yet, so it has no sector to
+            // mark. Its slots are all free and are listed below; a new registration writes the header (and
+            // gives it a sector) on first use.
             if (b.ChunkIdx != Max<ui32>()) {
                 const TPersistentBufferSectorInfo barrierSector{.ChunkIdx = b.ChunkIdx, .SectorIdx = b.SectorIdx};
                 allocator.MarkOccupied(std::span<const TPersistentBufferSectorInfo>(&barrierSector, 1));
-            } else {
-                // A placeholder below an accepted RecordIdx has no header on disk yet: all its slots are
-                // free for new registrations, which write the header (and give it a sector) on first use.
-                for (ui32 position = TPersistentBufferBarriers::MaxBarriersPerHeader; position--; ) {
-                    AddBarrierHole({pos, position});
-                }
             }
             ui32 endPosition = TPersistentBufferBarriers::MaxBarriersPerHeader;
             while (endPosition && !b.Header.Barriers[endPosition - 1].TabletId) {
@@ -286,6 +285,13 @@ namespace NKikimr::NDDisk {
                     }
                 }
             }
+            // The free tail of the last header is handed out through FreeBarrierPosition. In any other
+            // header the slots after its last registration are free slots like the holes before it.
+            if (!lastHeader) {
+                for (ui32 position = TPersistentBufferBarriers::MaxBarriersPerHeader; position-- > endPosition; ) {
+                    AddBarrierHole({pos, position});
+                }
+            }
         }
     }
 
@@ -293,25 +299,11 @@ namespace NKikimr::NDDisk {
         if ((header->Flags & TPersistentBufferHeader::IS_BARRIER) == 0) {
             return false;
         }
-        // RecordIdx is read from disk and, in a header without a checksum, is not verified by anything
-        // else: it must not be used to grow the table beyond the format bound. The bound is a constant, so
-        // whether a header is restored never depends on settings (MaxBarriersLimit, EnableChecksums) that
-        // may change across restarts. A header without CHECKSUMS_DISABLED had its checksum verified by the
-        // caller and is trusted.
-        if ((header->Flags & TPersistentBufferHeader::CHECKSUMS_DISABLED)
-                && header->RecordIdx >= TPersistentBufferBarriers::MaxHeadersWithoutChecksum) {
-            YDB_LOG_ERROR("TPersistentBufferBarriersManager::AddBarrier barrier header with invalid RecordIdx is skipped",
-                {"marker", "BSDD46"},
-                {"recordIdx", header->RecordIdx},
-                {"maxHeadersWithoutChecksum", TPersistentBufferBarriers::MaxHeadersWithoutChecksum},
-                {"chunkIdx", chunkIdx},
-                {"sectorIdx", sectorIdx});
-            return true;
-        }
         // Every barrier header that was written has a nonzero RecordLsn (it is incremented before the
         // write); a zero one cannot replace anything and must not grow the table. Otherwise the table
         // could end in an empty entry, whose positions RestoreBarriers lists as holes while
         // FreeBarrierPosition (0 for an empty entry) also points into it, so a slot would be handed out twice.
+        // Such a header does not count as a header on disk for the rule of MaxHeadersWithoutChecksum either.
         if (header->RecordLsn == 0) {
             YDB_LOG_ERROR("TPersistentBufferBarriersManager::AddBarrier barrier header with zero RecordLsn is skipped",
                 {"marker", "BSDD48"},
@@ -321,17 +313,74 @@ namespace NKikimr::NDDisk {
             return true;
         }
         TPersistentBufferBarriers* barriersHeader = (TPersistentBufferBarriers*)header;
-        auto idx = header->RecordIdx;
+        const ui32 idx = header->RecordIdx;
+        // RecordIdx is read from disk and, in a header without a checksum, is not verified by anything
+        // else, so such a header is accepted only under the rule of MaxHeadersWithoutChecksum (see the
+        // constant), which bounds the empty entries a damaged RecordIdx can create. Below the bound the
+        // rule always holds and the header is placed at once. At or above it the rule depends on the
+        // headers at lower indexes, which restore may find later, so the newest copy is kept until
+        // RestoreBarriers decides. A header without CHECKSUMS_DISABLED had its checksum verified by the
+        // caller and is trusted.
+        if ((header->Flags & TPersistentBufferHeader::CHECKSUMS_DISABLED)
+                && idx >= TPersistentBufferBarriers::MaxHeadersWithoutChecksum) {
+            auto [it, inserted] = UncheckedBarriersBeyondBound.try_emplace(idx, TEraseBarrier{chunkIdx, sectorIdx, *barriersHeader});
+            if (!inserted && it->second.Header.Header.RecordLsn < header->RecordLsn) {
+                it->second = {chunkIdx, sectorIdx, *barriersHeader};
+            }
+            return true;
+        }
+        PlaceBarrier({chunkIdx, sectorIdx, *barriersHeader});
+        return true;
+    }
+
+    void TPersistentBufferBarriersManager::PlaceBarrier(const TEraseBarrier& barrier) {
+        const ui32 idx = barrier.Header.Header.RecordIdx;
         // Slots below idx that have no header on disk yet stay empty entries without a sector, so
         // they are neither marked occupied nor written with a bogus header later.
         while (PersistentBufferBarriers.size() <= idx) {
             PersistentBufferBarriers.push_back(MakeEmptyBarrierEntry(PersistentBufferBarriers.size()));
         }
 
-        if (PersistentBufferBarriers[idx].Header.Header.RecordLsn < header->RecordLsn) {
-            PersistentBufferBarriers[idx] = {chunkIdx, sectorIdx, *barriersHeader};
+        if (PersistentBufferBarriers[idx].Header.Header.RecordLsn < barrier.Header.Header.RecordLsn) {
+            PersistentBufferBarriers[idx] = barrier;
         }
-        return true;
+    }
+
+    void TPersistentBufferBarriersManager::PlaceUncheckedBarriersBeyondBound() {
+        // The indexes that have a barrier header on disk, computed before any header is placed, so that
+        // placing one header does not change the count for the next.
+        std::vector<ui32> present;
+        present.reserve(PersistentBufferBarriers.size() + UncheckedBarriersBeyondBound.size());
+        // The entry at position idx holds the header with RecordIdx idx.
+        for (ui32 idx = 0; idx < PersistentBufferBarriers.size(); ++idx) {
+            if (PersistentBufferBarriers[idx].ChunkIdx != Max<ui32>()) {
+                present.push_back(idx);
+            }
+        }
+        for (const auto& entry : UncheckedBarriersBeyondBound) {
+            present.push_back(entry.first);
+        }
+        std::sort(present.begin(), present.end());
+        present.erase(std::unique(present.begin(), present.end()), present.end());
+
+        for (const auto& entry : UncheckedBarriersBeyondBound) {
+            const ui32 idx = entry.first;
+            const TEraseBarrier& barrier = entry.second;
+            const ui64 presentBelow = ui64(std::lower_bound(present.begin(), present.end(), idx) - present.begin());
+            const ui64 missingBelow = ui64(idx) - presentBelow;
+            if (missingBelow < TPersistentBufferBarriers::MaxHeadersWithoutChecksum) {
+                PlaceBarrier(barrier);
+            } else {
+                YDB_LOG_ERROR("TPersistentBufferBarriersManager::RestoreBarriers barrier header with invalid RecordIdx is skipped",
+                    {"marker", "BSDD46"},
+                    {"recordIdx", idx},
+                    {"missingBelow", missingBelow},
+                    {"maxHeadersWithoutChecksum", TPersistentBufferBarriers::MaxHeadersWithoutChecksum},
+                    {"chunkIdx", barrier.ChunkIdx},
+                    {"sectorIdx", barrier.SectorIdx});
+            }
+        }
+        std::map<ui32, TEraseBarrier>().swap(UncheckedBarriersBeyondBound);
     }
 
     bool TPersistentBufferBarriersManager::Compact(std::vector<ui64>& oldLsns, std::vector<ui64>& newLsns, TPersistentBufferFastErases& header) {

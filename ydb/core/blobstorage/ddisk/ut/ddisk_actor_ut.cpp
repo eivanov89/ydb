@@ -12716,8 +12716,9 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         UNIT_ASSERT_VALUES_EQUAL(info->Get()->EraseBarriers.at({TabletA, 0}), 5);
     }
 
-    // Restore never accepts a barrier header at or above MaxHeadersWithoutChecksum without a checksum,
-    // so such a header is written with a checksum even while checksums are disabled.
+    // Restore accepts a barrier header at or above MaxHeadersWithoutChecksum without a checksum only when
+    // the indexes below it have headers on disk, so such a header is written with a checksum even while
+    // checksums are disabled.
     Y_UNIT_TEST(PersistentBufferWritesBarrierBeyondUncheckedBoundWithChecksum) {
         TTestContext ctx;
         ctx.Runtime.RegisterService(MakeBlobStorageNodeWardenID(NodeId), ctx.Edge);
@@ -12801,9 +12802,9 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         }
     }
 
-    // RecordIdx of a barrier header is used as an index into the barrier table: a damaged value at or
-    // above MaxHeadersWithoutChecksum in a header without a checksum must make restore skip the header
-    // instead of resizing the table or indexing out of bounds.
+    // RecordIdx of a barrier header is used as an index into the barrier table: a damaged value in a
+    // header without a checksum that leaves MaxHeadersWithoutChecksum or more indexes below it without a
+    // header must make restore skip the header instead of resizing the table or indexing out of bounds.
     Y_UNIT_TEST(PersistentBufferRestoreSkipsBarrierHeaderWithRecordIdxBeyondUncheckedBound) {
         ui32 pdiskId = 130;
         for (const ui32 recordIdx : {NDDisk::TPersistentBufferBarriers::MaxHeadersWithoutChecksum, Max<ui32>()}) {
