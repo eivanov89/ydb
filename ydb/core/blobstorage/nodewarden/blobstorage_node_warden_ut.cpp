@@ -4131,11 +4131,13 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         };
         write(lsnA, selA, 'A');
         write(lsnB, selB, 'B');
-        ui32 headerChunkA = 0;
+        ui32 headerChunkA = 0, headerChunkB = 0;
         UNIT_ASSERT(f.Runtime.WrapInActorContext(original, [&](IActor* actor) {
             const auto& pb = *static_cast<TDDiskActor*>(actor);
-            headerChunkA = pb.PersistentBuffers.at(bufferId).Records.at(lsnA).Sectors.front().ChunkIdx;
-            UNIT_ASSERT_GT(pb.PersistentBufferSpaceAllocator.OwnedChunks.size(), 1u);
+            const auto& records = pb.PersistentBuffers.at(bufferId).Records;
+            headerChunkA = records.at(lsnA).Sectors.front().ChunkIdx;
+            headerChunkB = records.at(lsnB).Sectors.front().ChunkIdx;
+            UNIT_ASSERT_UNEQUAL(headerChunkA, headerChunkB);
         }));
         Cerr << "PB replay: both write OKs observed before first slot restart" << Endl;
 
@@ -4146,7 +4148,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             const auto type = ev->GetTypeRewrite();
             if (interceptRestore && type == TPrivate::EvReadPersistentBufferPart && ev->Recipient != original) {
                 const auto* part = ev->Get<TPrivate::TEvReadPersistentBufferPart>();
-                if (part->IsRestore && part->PartCookie != headerChunkA) {
+                if (part->IsRestore && part->PartCookie == headerChunkB) {
                     UNIT_ASSERT(part->Status == TStatus::OK);
                     middle = ev->Recipient;
                     heldRestore = std::move(ev);
@@ -4157,7 +4159,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             if (interceptStop && type == TEvents::TSystem::Poison && ev->Recipient == middle) {
                 middlePoisoned = true;
             }
-            if (interceptStop && type == TPrivate::EvCompleteStop && ev->Recipient == middle) {
+            if (interceptStop && type == TPrivate::EvFinishStopping && ev->Recipient == middle) {
                 heldStop = std::move(ev);
                 interceptStop = false;
                 return false;
@@ -4181,11 +4183,17 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             return count;
         };
         f.Runtime.Sim([&] { return restoreCount() != 1; });
-        UNIT_ASSERT(f.Runtime.WrapInActorContext(middle, [&](IActor* actor) {
-            const auto& pb = *static_cast<TDDiskActor*>(actor);
-            UNIT_ASSERT(pb.PersistentBuffers.at(bufferId).Records.contains(lsnA));
-        }));
-        Cerr << "PB replay: middle PB staged A, one healthy chunk result held, ready=false" << Endl;
+        const auto checkPartialIndex = [&] {
+            UNIT_ASSERT(f.Runtime.WrapInActorContext(middle, [&](IActor* actor) {
+                const auto& pb = *static_cast<TDDiskActor*>(actor);
+                const auto& records = pb.PersistentBuffers.at(bufferId).Records;
+                UNIT_ASSERT(records.contains(lsnA));
+                UNIT_ASSERT(!records.contains(lsnB));
+            }));
+        };
+        checkPartialIndex();
+        Cerr << "PB replay: A staged, B absent, ready=false; A header chunk=" << headerChunkA
+            << ", held B header chunk=" << headerChunkB << Endl;
 
         interceptStop = true;
         f.RestartDDisk();
@@ -4197,7 +4205,8 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         // handler must consume the last cookie without finalizing or publishing readiness.
         f.Runtime.Send(std::move(heldRestore), f.NodeId);
         f.Runtime.Sim([&] { return restoreCount() != 0; });
-        Cerr << "PB replay: stopping PB consumed last result, ready=false" << Endl;
+        checkPartialIndex();
+        Cerr << "PB replay: stopping PB consumed B result before FinishStopping, B absent, ready=false" << Endl;
         f.Runtime.Send(std::move(heldStop), f.NodeId);
         f.Runtime.Sim([&] { return !middleGone; });
         UNIT_ASSERT(!f.IsActorAlive(middle));
