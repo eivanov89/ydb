@@ -12563,14 +12563,17 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         }
         const TDiskHandle disk2 = CreateDDiskWithRestoredChunkData(ctx, pdiskId, SlotId,
             persistentBufferChunks, persistentBufferUniqueId, chunkData, format);
+        WaitPersistentBufferReady(ctx, disk2.PBServiceId);
+        auto info = SendToDDiskAndWait<NDDisk::TEvPersistentBufferInfo>(
+            ctx, disk2.PBServiceId, new NDDisk::TEvGetPersistentBufferInfo(false, true));
         if (check.ExpectBarriersDropped) {
-            WaitPersistentBufferReady(ctx, disk2.PBServiceId);
-            auto info = SendToDDiskAndWait<NDDisk::TEvPersistentBufferInfo>(
-                ctx, disk2.PBServiceId, new NDDisk::TEvGetPersistentBufferInfo(false, true));
             UNIT_ASSERT_VALUES_EQUAL(info->Get()->EraseBarriers.size(), 0);
             UNIT_ASSERT_VALUES_EQUAL(info->Get()->TabletInfos.size(), 0);
             return;
         }
+        // Connect registers the buffer again when restore lost the registration, so it is checked first.
+        UNIT_ASSERT_VALUES_EQUAL(info->Get()->EraseBarriers.size(), 1);
+        UNIT_ASSERT(info->Get()->EraseBarriers.contains(std::pair<ui64, ui8>(TabletId, 0)));
         const NDDisk::TQueryCredentials creds2 = Connect(ctx, disk2.PBServiceId, TabletId, 1);
         auto list = SendToDDiskAndWait<NDDisk::TEvListPersistentBufferResult>(
             ctx, disk2.PBServiceId, new NDDisk::TEvListPersistentBuffer(creds2));
