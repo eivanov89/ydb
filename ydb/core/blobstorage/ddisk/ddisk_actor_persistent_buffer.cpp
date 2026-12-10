@@ -754,7 +754,7 @@ namespace NKikimr::NDDisk {
                         {"lsn", id.Lsn});
                 }
             }
-            PersistentBufferRestoreRecords.clear();
+            PersistentBufferRestoreRecords = {};
             std::erase_if(PersistentBuffers, [](const auto& pb) { return pb.second.Records.empty(); });
             PersistentBufferDataSectorChecksums.clear();
 
