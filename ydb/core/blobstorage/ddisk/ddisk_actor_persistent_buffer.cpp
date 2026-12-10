@@ -727,9 +727,12 @@ namespace NKikimr::NDDisk {
                 // PersistentBufferDataSectorChecksums (that map is only filled for sectors that do
                 // NOT match the header signature). Validation below only applies to the actual
                 // payload sectors, i.e. indices [1, Sectors.size()).
+                // A stale header may point outside the restored chunks; such a record is invalid.
                 for (size_t i = 1; i < record.Sectors.size(); ++i) {
                     const auto& sector = record.Sectors[i];
-                    if (PersistentBufferDataSectorChecksums[sector.ChunkIdx][sector.SectorIdx] != sector.Checksum) {
+                    const auto chunk = PersistentBufferDataSectorChecksums.find(sector.ChunkIdx);
+                    if (chunk == PersistentBufferDataSectorChecksums.end() || sector.SectorIdx >= chunk->second.size()
+                            || chunk->second[sector.SectorIdx] != sector.Checksum) {
                         return false;
                     }
                 }
