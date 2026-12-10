@@ -760,7 +760,6 @@ namespace NKikimr::NDDisk {
                 }
             }
             PersistentBufferRestoreRecords = {};
-            std::erase_if(PersistentBuffers, [](const auto& pb) { return pb.second.Records.empty(); });
             PersistentBufferDataSectorChecksums.clear();
 
             PersistentBufferBarriersManager.RestoreBarriers(PersistentBuffers, PersistentBufferSpaceAllocator);
