@@ -4303,6 +4303,97 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         fixture.Read(true, creds, 'B', 1);
     }
 
+    Y_UNIT_TEST(RecoverNewerFlushWhenEarlierSyncFinishesLate) {
+        using TStatus = TRequestedPDiskRestartFixture::TStatus;
+        TRequestedPDiskRestartFixture f(false);
+        auto dest = f.Connect(f.DDiskServiceId);
+        const auto pb = f.Connect(f.PBService);
+        const auto parent = f.LookupDDiskActor();
+        auto* system = f.Runtime.GetNode(f.NodeId)->ActorSystem.get();
+        const auto pdiskService = MakeBlobStoragePDiskID(f.NodeId, f.PDiskId);
+        const auto pdisk = system->LookupLocalService(pdiskService);
+        constexpr ui32 size = 4096;
+        const NDDisk::TBlockSelector leading(0, size, size);
+        const NDDisk::TBlockSelector target(0, 0, size);
+        const NDDisk::TEvSync::TDDiskId id{f.NodeId, f.PDiskId, f.VDiskSlotId};
+        auto writePB = [&](ui64 lsn, const NDDisk::TBlockSelector& selector, char value) {
+            auto data = TRcBuf::UninitializedPageAligned(size);
+            memset(data.GetDataMut(), value, size);
+            auto request = std::make_unique<NDDisk::TEvWritePersistentBuffer>(
+                pb, selector, lsn, NDDisk::TWriteInstruction(0));
+            request->AddPayload(TRope(std::move(data)));
+            f.Send(f.PBService, request.release(), lsn);
+            auto reply = f.Grab<NDDisk::TEvWritePersistentBufferResult>();
+            UNIT_ASSERT_VALUES_EQUAL(reply->Cookie, lsn);
+            UNIT_ASSERT_C(reply->Get()->Record.GetStatus() == TStatus::OK, reply->Get()->Record.DebugString());
+        };
+        auto sync = [&](ui64 cookie, bool batch) {
+            auto request = std::make_unique<NDDisk::TEvSync>(dest);
+            if (batch) {
+                request->AddSegmentFromPB(id, *pb.DDiskInstanceGuid, leading, 10, pb.Generation);
+            }
+            request->AddSegmentFromPB(id, *pb.DDiskInstanceGuid, target, batch ? 20 : 30, pb.Generation);
+            f.Send(f.DDiskServiceId, request.release(), cookie);
+        };
+        auto expectSync = [&](ui64 cookie) {
+            auto reply = f.Grab<NDDisk::TEvSyncResult>();
+            UNIT_ASSERT_VALUES_EQUAL(reply->Cookie, cookie);
+            UNIT_ASSERT_C(reply->Get()->Record.GetStatus() == TStatus::OK, reply->Get()->Record.DebugString());
+        };
+
+        f.Write(false, dest, '0', 1);
+        f.WriteReply(false);
+        writePB(10, leading, 'G');
+        writePB(20, target, 'A');
+        std::optional<ui64> rawCookie;
+        std::unique_ptr<IEventHandle> completion;
+        f.Runtime.FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (!rawCookie && ev->Sender == parent && ev->GetTypeRewrite() == NPDisk::TEvChunkWriteRaw::EventType) {
+                const auto& raw = *ev->Get<NPDisk::TEvChunkWriteRaw>();
+                if (raw.Data.size() == size && raw.Data.ConvertToString() == TString(size, 'G')) {
+                    rawCookie = ev->Cookie;
+                }
+            } else if (rawCookie && ev->Cookie == *rawCookie && ev->Recipient == parent &&
+                    ev->GetTypeRewrite() == NPDisk::TEvChunkWriteRawResult::EventType) {
+                UNIT_ASSERT_VALUES_EQUAL(ev->Get<NPDisk::TEvChunkWriteRawResult>()->Status, NKikimrProto::OK);
+                completion = std::move(ev);
+                return false;
+            }
+            return true;
+        };
+        sync(101, true);
+        f.Runtime.Sim([&] { return !completion; });
+        UNIT_ASSERT(completion);
+        f.Runtime.FilterFunction = {};
+        // The production caller's local deadline has elapsed at this boundary.
+        writePB(30, target, 'B');
+        sync(102, true);
+        expectSync(102);
+        f.Read(false, dest, 'A', 0);
+        sync(103, false);
+        expectSync(103);
+        f.Read(false, dest, 'B', 0);
+        f.Runtime.Send(std::move(completion), f.NodeId);
+        expectSync(101);
+
+        f.RestartDDisk();
+        f.Runtime.Sim([&] { return !f.LookupDDiskActor() || f.LookupDDiskActor() == parent; });
+        UNIT_ASSERT(!f.IsActorAlive(parent));
+        UNIT_ASSERT_VALUES_EQUAL(system->LookupLocalService(pdiskService), pdisk);
+        dest = f.Connect(f.DDiskServiceId);
+        f.Send(f.DDiskServiceId, new NDDisk::TEvRead(dest, target, {true}));
+        auto read = f.Grab<NDDisk::TEvReadResult>();
+        UNIT_ASSERT_C(read->Get()->Record.GetStatus() == TStatus::OK, read->Get()->Record.DebugString());
+        const TString bytes = read->Get()->GetPayload(0).ConvertToString();
+        const bool oldVersion = bytes == TString(size, 'A');
+        const bool newVersion = bytes == TString(size, 'B');
+        Cerr << "flush recover: retry OK/read A, newer OK/read B, first Sync OK last; "
+             << "after slot restart bytes=" << bytes.size() << " allA=" << oldVersion
+             << " allB=" << newVersion << Endl;
+        UNIT_ASSERT_C(newVersion, "expected 4096 B bytes after recovery; size=" << bytes.size()
+            << " allA=" << oldVersion << " allB=" << newVersion);
+    }
+
     Y_UNIT_TEST(RequestedPDiskRestartDrainsBothNativeCompletionOrders) {
         if (!NPDisk::RequireUring()) { return; }
         for (const bool parentFirst : {false, true}) {
