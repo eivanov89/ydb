@@ -4303,7 +4303,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         fixture.Read(true, creds, 'B', 1);
     }
 
-    Y_UNIT_TEST(RecoverNewerFlushWhenEarlierSyncFinishesLate) {
+    TString ReadAfterLateFlushAndRestart() {
         using TStatus = TRequestedPDiskRestartFixture::TStatus;
         TRequestedPDiskRestartFixture f(false);
         auto dest = f.Connect(f.DDiskServiceId);
@@ -4390,8 +4390,22 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         Cerr << "flush recover: retry OK/read A, newer OK/read B, first Sync OK last; "
              << "after slot restart bytes=" << bytes.size() << " allA=" << oldVersion
              << " allB=" << newVersion << Endl;
-        UNIT_ASSERT_C(newVersion, "expected 4096 B bytes after recovery; size=" << bytes.size()
-            << " allA=" << oldVersion << " allB=" << newVersion);
+        return bytes;
+    }
+
+    Y_UNIT_TEST(RecoverNewerFlushWhenEarlierSyncFinishesLate) {
+        const TString bytes = ReadAfterLateFlushAndRestart();
+        UNIT_ASSERT_C(bytes == TString(4096, 'B'), "expected 4096 B bytes after recovery; size="
+            << bytes.size() << " allA=" << (bytes == TString(4096, 'A')));
+    }
+
+    Y_UNIT_TEST(MeasureDestinationAfterLateFlushAndRestart) {
+        const TString bytes = ReadAfterLateFlushAndRestart();
+        // Classify the recovered image independently of the version obligation above.
+        UNIT_ASSERT_C(bytes == TString(4096, 'A') || bytes == TString(4096, 'B'),
+            "recovered image did not match either complete source record");
+        Cerr << "measured destination after restart: "
+             << bytes.size() << " bytes, entire record " << bytes.front() << Endl;
     }
 
     Y_UNIT_TEST(RequestedPDiskRestartDrainsBothNativeCompletionOrders) {
