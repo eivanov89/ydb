@@ -682,23 +682,12 @@ namespace NKikimr::NDDisk {
                 auto* pos = headerRope.Begin().ContiguousDataMut() + sizeof(TPersistentBufferHeader);
                 for (ui32 batchIdx = 0; batchIdx < header->BatchSize; ++batchIdx) {
                     TPersistentBufferLsnRecordHeader* recordHeader = reinterpret_cast<TPersistentBufferLsnRecordHeader*>(pos);
-                    auto& buffer = PersistentBuffers[{recordHeader->TabletId, recordHeader->Generation, recordHeader->DirectBlockGroupIndex}];
-                    auto [it, inserted] = buffer.Records.try_emplace(recordHeader->Lsn);
-                    TPersistentBuffer::TRecord* record = &it->second;
-                    if (!inserted) {
-                        YDB_LOG_DEBUG_COMP(NKikimrServices::BS_PERSISTENT_BUFFER, "TDDiskActor::StartRestorePersistentBuffer duplicated lsn for tablet in persistent buffer",
-                            {"marker", "BSPB"},
-                            {"PBufferId", SelfId()},
-                            {"tabletId", recordHeader->TabletId},
-                            {"VChunkIndex", recordHeader->VChunkIndex},
-                            {"lsn", recordHeader->Lsn});
-                        // Keep both candidates until their data sectors are validated.
-                        record = &PersistentBufferRestoreDuplicates.emplace_back(
-                            TPersistentBufferRecordId{recordHeader->TabletId, recordHeader->Generation,
-                                recordHeader->Lsn, recordHeader->DirectBlockGroupIndex},
-                            TPersistentBuffer::TRecord{}).second;
-                    }
-                    TPersistentBuffer::TRecord& pr = *record;
+                    // Records are kept aside until all chunks are read: a stale header can carry the
+                    // key of a live record, so the choice between them waits for data validation.
+                    TPersistentBuffer::TRecord& pr = PersistentBufferRestoreRecords.emplace_back(
+                        TPersistentBufferRecordId{recordHeader->TabletId, recordHeader->Generation,
+                            recordHeader->Lsn, recordHeader->DirectBlockGroupIndex},
+                        TPersistentBuffer::TRecord{}).second;
                     pr = {
                         .OffsetInBytes = recordHeader->OffsetInBytes,
                         .Size = recordHeader->Size,
@@ -746,26 +735,26 @@ namespace NKikimr::NDDisk {
                 }
                 return true;
             };
-            for (auto& [_, pb] : PersistentBuffers) {
-                std::erase_if(pb.Records, [&](const auto& pair) {
-                    return !isRestoredRecordValid(pair.second);
-                });
-            }
-            // A header scanned later may carry the LSN of an already parsed record, for example a
-            // stale header of a torn write that was retried. Use such a candidate only if it is
-            // valid and no valid candidate for its LSN has been kept.
-            for (auto& [id, record] : PersistentBufferRestoreDuplicates) {
-                if (isRestoredRecordValid(record)) {
-                    auto& pb = PersistentBuffers[{id.TabletId, id.Generation, id.DirectBlockGroupIndex}];
-                    pb.Records.try_emplace(id.Lsn, std::move(record));
+            // Keep the first valid candidate for each key. A later header with the same key can be a
+            // stale one, for example of a torn write that was retried, and must not replace it.
+            for (auto& [id, record] : PersistentBufferRestoreRecords) {
+                if (!isRestoredRecordValid(record)) {
+                    continue;
+                }
+                auto& pb = PersistentBuffers[{id.TabletId, id.Generation, id.DirectBlockGroupIndex}];
+                const ui32 size = record.Size;
+                if (pb.Records.try_emplace(id.Lsn, std::move(record)).second) {
+                    pb.Size += size;
+                } else {
+                    YDB_LOG_DEBUG_COMP(NKikimrServices::BS_PERSISTENT_BUFFER, "TDDiskActor::StartRestorePersistentBuffer duplicated lsn for tablet in persistent buffer",
+                        {"marker", "BSPB"},
+                        {"PBufferId", SelfId()},
+                        {"tabletId", id.TabletId},
+                        {"VChunkIndex", record.VChunkIndex},
+                        {"lsn", id.Lsn});
                 }
             }
-            PersistentBufferRestoreDuplicates.clear();
-            for (auto& [_, pb] : PersistentBuffers) {
-                for (const auto& [_, r] : pb.Records) {
-                    pb.Size += r.Size;
-                }
-            }
+            PersistentBufferRestoreRecords.clear();
             std::erase_if(PersistentBuffers, [](const auto& pb) { return pb.second.Records.empty(); });
             PersistentBufferDataSectorChecksums.clear();
 

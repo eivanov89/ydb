@@ -12718,6 +12718,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                     || ctx.Runtime.WrapInActorContext(persistentBufferActorId, [](IActor*) {}))
                 && ++eventsProcessed <= 200;
         });
+        UNIT_ASSERT(!ctx.Runtime.WrapInActorContext(ddiskActorId, [](IActor*) {}));
         UNIT_ASSERT(!ctx.Runtime.WrapInActorContext(persistentBufferActorId, [](IActor*) {}));
 
         // Restore: complete the chunk reads with the stale header's chunk last.
