@@ -15284,7 +15284,9 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
 
     Y_UNIT_TEST(PersistentBufferEraseCookieMismatchNoCrash) {
         // Both erase cookies must complete successfully and leave the list empty.
-        ObserveEraseSectorEligibility(/*withBarrier=*/true);
+        const auto eligibility = ObserveEraseSectorEligibility(/*withBarrier=*/true);
+        Cerr << "PB cutoff data-sector eligibility: WhileDataWritePending=" << eligibility.WhileDataWritePending
+             << " AfterDataWriteCompleted=" << eligibility.AfterDataWriteCompleted << Endl;
     }
 
     Y_UNIT_TEST(PersistentBufferSingleEraseReleasesDataSectorOnCompletion) {
