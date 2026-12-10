@@ -509,7 +509,12 @@ namespace NKikimr::NDDisk {
                     const ui64 expected = hasIncomingPayloadChecksums && !signatureCorrected
                         ? incomingChecksums[i] ^ PersistentBufferUniqueId
                         : CalculateChecksum(it);
-                    if (data.Sectors[i + 1].Checksum != expected) {
+                    // The checksum alone cannot tell a sector that starts with the signature byte
+                    // from one that starts with zero and has the same remaining bytes: both have
+                    // the same corrected bytes on disk and the same stored checksum. Only the
+                    // signature correction flag distinguishes them, so it must match as well.
+                    const bool storedSignatureCorrected = static_cast<bool>(data.Sectors[i + 1].HasSignatureCorrection);
+                    if (data.Sectors[i + 1].Checksum != expected || storedSignatureCorrected != signatureCorrected) {
                         dataEqual = false;
                         break;
                     }
