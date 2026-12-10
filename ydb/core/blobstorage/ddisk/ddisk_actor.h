@@ -1490,6 +1490,9 @@ namespace NKikimr::NDDisk {
         bool PersistentBufferReady = false;
 
         absl::flat_hash_map<ui64, std::vector<ui64>> PersistentBufferDataSectorChecksums;
+        // Restore-time records whose LSN was already parsed from another header. A stale
+        // header can carry the LSN of a live record, so the choice waits for data validation.
+        std::vector<std::pair<TPersistentBufferRecordId, TPersistentBuffer::TRecord>> PersistentBufferRestoreDuplicates;
         absl::flat_hash_set<ui32> PersistentBufferAllocatedChunks;
         absl::flat_hash_set<ui32> PersistentBufferRestoringChunks;
 
