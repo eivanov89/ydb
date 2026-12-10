@@ -759,7 +759,8 @@ namespace NKikimr::NDDisk {
                         {"lsn", id.Lsn});
                 }
             }
-            PersistentBufferRestoreRecords = {};
+            // Release the storage: clear() and assignment from {} keep the capacity.
+            decltype(PersistentBufferRestoreRecords)().swap(PersistentBufferRestoreRecords);
             PersistentBufferDataSectorChecksums.clear();
 
             PersistentBufferBarriersManager.RestoreBarriers(PersistentBuffers, PersistentBufferSpaceAllocator);
