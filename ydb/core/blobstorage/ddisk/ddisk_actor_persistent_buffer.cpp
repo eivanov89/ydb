@@ -344,7 +344,7 @@ namespace NKikimr::NDDisk {
         header->NodeId = BaseInfo.PDiskActorID.NodeId();
         header->PDiskId = BaseInfo.PDiskId;
         header->SlotId = BaseInfo.VDiskSlotId;
-        header->RecordLsn = 0;
+        header->RecordLsn = ++PersistentBufferWriteSequence;
         header->RecordIdx = 0;
         header->Flags = TPersistentBufferHeader::NONE;
         header->BatchSize = 1;
@@ -681,7 +681,10 @@ namespace NKikimr::NDDisk {
                     PersistentBufferBarriersManager.AddErase(header, chunkIdx, sectorIdx);
                     continue;
                 }
-                auto* pos = headerRope.Begin().ContiguousDataMut() + sizeof(TPersistentBufferHeader);
+                // New data headers must order after every data header on disk, including the ones
+                // that restore drops.
+                PersistentBufferWriteSequence = Max(PersistentBufferWriteSequence, header->RecordLsn);
+                auto* pos =headerRope.Begin().ContiguousDataMut() + sizeof(TPersistentBufferHeader);
                 for (ui32 batchIdx = 0; batchIdx < header->BatchSize; ++batchIdx) {
                     TPersistentBufferLsnRecordHeader* recordHeader = reinterpret_cast<TPersistentBufferLsnRecordHeader*>(pos);
                     // Records are kept aside until all chunks are read: a stale header can carry the
@@ -1412,7 +1415,7 @@ namespace NKikimr::NDDisk {
         header->NodeId = BaseInfo.PDiskActorID.NodeId();
         header->PDiskId = BaseInfo.PDiskId;
         header->SlotId = BaseInfo.VDiskSlotId;
-        header->RecordLsn = 0;
+        header->RecordLsn = ++PersistentBufferWriteSequence;
         header->RecordIdx = 0;
         header->Flags = TPersistentBufferHeader::NONE;
         header->BatchSize = inflight.Records.size();
