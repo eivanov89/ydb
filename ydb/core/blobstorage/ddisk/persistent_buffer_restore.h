@@ -18,7 +18,7 @@ namespace NKikimr::NDDisk {
         bool Valid = false;
     };
 
-    // Chooses the candidates that restore keeps. Returns their indexes in increasing order.
-    std::vector<size_t> SelectRestoredPersistentBufferRecords(const std::vector<TPersistentBufferRestoreCandidate>& candidates);
+    // Chooses the candidates that restore keeps: the result has one flag per candidate.
+    std::vector<bool> SelectRestoredPersistentBufferRecords(const std::vector<TPersistentBufferRestoreCandidate>& candidates);
 
 } // NKikimr::NDDisk

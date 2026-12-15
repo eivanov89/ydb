@@ -37,11 +37,12 @@ namespace {
             candidates.push_back(labeled[i].Candidate);
         }
         const auto kept = SelectRestoredPersistentBufferRecords(candidates);
-        UNIT_ASSERT(std::is_sorted(kept.begin(), kept.end()));
+        UNIT_ASSERT_VALUES_EQUAL(kept.size(), candidates.size());
         std::vector<TString> labels;
-        for (size_t i : kept) {
-            UNIT_ASSERT(i < order.size());
-            labels.push_back(labeled[order[i]].Label);
+        for (size_t i = 0; i < kept.size(); ++i) {
+            if (kept[i]) {
+                labels.push_back(labeled[order[i]].Label);
+            }
         }
         std::sort(labels.begin(), labels.end());
         return labels;

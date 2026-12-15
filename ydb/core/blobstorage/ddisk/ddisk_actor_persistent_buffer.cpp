@@ -749,11 +749,11 @@ namespace NKikimr::NDDisk {
                 candidate.Valid = isRestoredRecordValid(candidate.Record);
             }
             const auto kept = SelectRestoredPersistentBufferRecords(PersistentBufferRestoreRecords);
-            for (size_t i = 0, next = 0; i < PersistentBufferRestoreRecords.size(); ++i) {
+            for (size_t i = 0; i < PersistentBufferRestoreRecords.size(); ++i) {
                 auto& candidate = PersistentBufferRestoreRecords[i];
                 const auto& id = candidate.Id;
                 auto& record = candidate.Record;
-                if (next == kept.size() || kept[next] != i) {
+                if (!kept[i]) {
                     if (candidate.Valid) {
                         YDB_LOG_DEBUG_COMP(NKikimrServices::BS_PERSISTENT_BUFFER, "TDDiskActor::StartRestorePersistentBuffer superseded record in persistent buffer",
                             {"marker", "BSPB"},
@@ -765,7 +765,6 @@ namespace NKikimr::NDDisk {
                     }
                     continue;
                 }
-                ++next;
                 auto& pb = PersistentBuffers[{id.TabletId, id.Generation, id.DirectBlockGroupIndex}];
                 pb.Size += record.Size;
                 const bool inserted = pb.Records.emplace(id.Lsn, std::move(record)).second;

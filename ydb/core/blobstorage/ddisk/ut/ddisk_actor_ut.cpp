@@ -12811,7 +12811,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
     //  - S1: only the header of the attempt reached the disk; the retry must survive;
     //  - S2: the whole attempt reached the disk and the retry was then erased by a zeroing erase;
     //    the key must stay erased.
-    void CheckRestoreAfterFailedAttempt(bool wholeAttemptPersisted, bool eraseRetry, bool attemptReadLast) {
+    void CheckRestoreAfterFailedAttempt(bool erasedRetryOverCompleteAttempt, bool attemptReadLast) {
         TTestContext ctx;
         constexpr ui64 Lsn = 1;
         constexpr ui64 OtherLsn = 2;
@@ -12825,7 +12825,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         const ui64 persistentBufferUniqueId =
             WrittenHeader(*attemptRaw->Get()).PersistentBufferUniqueId;
         UNIT_ASSERT(persistentBufferUniqueId);
-        writer.Persist(*attemptRaw->Get(), wholeAttemptPersisted ? 2 * BlockSize : BlockSize);
+        writer.Persist(*attemptRaw->Get(), erasedRetryOverCompleteAttempt ? 2 * BlockSize : BlockSize);
         writer.CompleteWrite(*attemptRaw, true);
         // The concurrent write fails without reaching the disk and releases its sectors.
         writer.CompleteWrite(*otherRaw, true);
@@ -12833,7 +12833,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         auto retryRaw = writer.SendWrite(Lsn, payload);
         writer.Persist(*retryRaw->Get(), retryRaw->Get()->Data.size());
         writer.CompleteWrite(*retryRaw, false);
-        if (eraseRetry) {
+        if (erasedRetryOverCompleteAttempt) {
             writer.ZeroingErase(Lsn);
         }
 
@@ -12852,7 +12852,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             ctx, disk2.PBServiceId, new NDDisk::TEvListPersistentBuffer(creds2));
         AssertStatus(list, TReplyStatus::OK);
         const NDDisk::TBlockSelector selector{1, 0, BlockSize};
-        if (eraseRetry) {
+        if (erasedRetryOverCompleteAttempt) {
             UNIT_ASSERT_VALUES_EQUAL_C(list->Get()->Record.RecordsSize(), 0, "the erased record must stay erased");
             AssertStatus(SendToDDiskAndWait<NDDisk::TEvReadPersistentBufferResult>(ctx, disk2.PBServiceId,
                 new NDDisk::TEvReadPersistentBuffer(creds2, selector, Lsn, 1, {true})), TReplyStatus::MISSING_RECORD);
@@ -12872,19 +12872,19 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
     }
 
     Y_UNIT_TEST(PersistentBufferRestoreKeepsRetryOverTornAttemptReadLast) {
-        CheckRestoreAfterFailedAttempt(false, false, true);
+        CheckRestoreAfterFailedAttempt(false, true);
     }
 
     Y_UNIT_TEST(PersistentBufferRestoreKeepsRetryOverTornAttemptReadFirst) {
-        CheckRestoreAfterFailedAttempt(false, false, false);
+        CheckRestoreAfterFailedAttempt(false, false);
     }
 
-    Y_UNIT_TEST(PersistentBufferRestoreKeepsErasedRetryOverCompleteAttemptReadLast) {
-        CheckRestoreAfterFailedAttempt(true, true, true);
+    Y_UNIT_TEST(PersistentBufferRestoreKeepsRetryEraseOverCompleteAttemptReadLast) {
+        CheckRestoreAfterFailedAttempt(true, true);
     }
 
-    Y_UNIT_TEST(PersistentBufferRestoreKeepsErasedRetryOverCompleteAttemptReadFirst) {
-        CheckRestoreAfterFailedAttempt(true, true, false);
+    Y_UNIT_TEST(PersistentBufferRestoreKeepsRetryEraseOverCompleteAttemptReadFirst) {
+        CheckRestoreAfterFailedAttempt(true, false);
     }
 
     // New data headers continue the write sequence found at restore: past every data header on
