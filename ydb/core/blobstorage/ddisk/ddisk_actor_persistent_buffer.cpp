@@ -92,7 +92,7 @@ namespace NKikimr::NDDisk {
 
         if (auto deallocateChunkIdx = PersistentBufferSpaceAllocator.LockedChunkIdx; PersistentBufferSpaceAllocator.DeallocateChunk()) {
             auto ddiskActorId = MakeBlobStorageDDiskId(SelfId().NodeId(), BaseInfo.PDiskId, BaseInfo.VDiskSlotId);
-            Send(ddiskActorId, new TEvPrivate::TEvDeallocatePersistentBufferChunk(deallocateChunkIdx));
+            Send(ddiskActorId, new TEvPrivate::TEvDeallocatePersistentBufferChunk(deallocateChunkIdx, PersistentBufferWriteSequence));
             YDB_LOG_DEBUG_COMP(NKikimrServices::BS_PERSISTENT_BUFFER, "TDDiskActor::ProcessDeallocatePersistentBufferChunk deallocate chunk",
                 {"marker", "BSPB"},
                 {"PBufferId", SelfId()},
@@ -685,11 +685,13 @@ namespace NKikimr::NDDisk {
                 for (ui32 batchIdx = 0; batchIdx < header->BatchSize; ++batchIdx) {
                     TPersistentBufferLsnRecordHeader* recordHeader = reinterpret_cast<TPersistentBufferLsnRecordHeader*>(pos);
                     // Records are kept aside until all chunks are read: a stale header can carry the
-                    // key of a live record, so the choice between them waits for data validation.
-                    TPersistentBuffer::TRecord& pr = PersistentBufferRestoreRecords.emplace_back(
-                        TPersistentBufferRecordId{recordHeader->TabletId, recordHeader->Generation,
-                            recordHeader->Lsn, recordHeader->DirectBlockGroupIndex},
-                        TPersistentBuffer::TRecord{}).second;
+                    // key or the sectors of a live record, so the choice waits for every header.
+                    auto& candidate = PersistentBufferRestoreRecords.emplace_back(TPersistentBufferRestoreCandidate{
+                        .Id = {recordHeader->TabletId, recordHeader->Generation, recordHeader->Lsn,
+                            recordHeader->DirectBlockGroupIndex},
+                        .Sequence = header->RecordLsn,
+                    });
+                    TPersistentBuffer::TRecord& pr = candidate.Record;
                     pr = {
                         .OffsetInBytes = recordHeader->OffsetInBytes,
                         .Size = recordHeader->Size,
@@ -740,24 +742,31 @@ namespace NKikimr::NDDisk {
                 }
                 return true;
             };
-            // Keep the first valid candidate for each key. A later header with the same key can be a
-            // stale one, for example of a torn write that was retried, and must not replace it.
-            for (auto& [id, record] : PersistentBufferRestoreRecords) {
-                if (!isRestoredRecordValid(record)) {
+            for (auto& candidate : PersistentBufferRestoreRecords) {
+                candidate.Valid = isRestoredRecordValid(candidate.Record);
+            }
+            const auto kept = SelectRestoredPersistentBufferRecords(PersistentBufferRestoreRecords);
+            for (size_t i = 0, next = 0; i < PersistentBufferRestoreRecords.size(); ++i) {
+                auto& candidate = PersistentBufferRestoreRecords[i];
+                const auto& id = candidate.Id;
+                auto& record = candidate.Record;
+                if (next == kept.size() || kept[next] != i) {
+                    if (candidate.Valid) {
+                        YDB_LOG_DEBUG_COMP(NKikimrServices::BS_PERSISTENT_BUFFER, "TDDiskActor::StartRestorePersistentBuffer superseded record in persistent buffer",
+                            {"marker", "BSPB"},
+                            {"PBufferId", SelfId()},
+                            {"tabletId", id.TabletId},
+                            {"VChunkIndex", record.VChunkIndex},
+                            {"lsn", id.Lsn},
+                            {"sequence", candidate.Sequence});
+                    }
                     continue;
                 }
+                ++next;
                 auto& pb = PersistentBuffers[{id.TabletId, id.Generation, id.DirectBlockGroupIndex}];
-                const ui32 size = record.Size;
-                if (pb.Records.try_emplace(id.Lsn, std::move(record)).second) {
-                    pb.Size += size;
-                } else {
-                    YDB_LOG_DEBUG_COMP(NKikimrServices::BS_PERSISTENT_BUFFER, "TDDiskActor::StartRestorePersistentBuffer duplicated lsn for tablet in persistent buffer",
-                        {"marker", "BSPB"},
-                        {"PBufferId", SelfId()},
-                        {"tabletId", id.TabletId},
-                        {"VChunkIndex", record.VChunkIndex},
-                        {"lsn", id.Lsn});
-                }
+                pb.Size += record.Size;
+                const bool inserted = pb.Records.emplace(id.Lsn, std::move(record)).second;
+                Y_ABORT_UNLESS(inserted);
             }
             // Release the storage: clear() and assignment from {} keep the capacity.
             decltype(PersistentBufferRestoreRecords)().swap(PersistentBufferRestoreRecords);
