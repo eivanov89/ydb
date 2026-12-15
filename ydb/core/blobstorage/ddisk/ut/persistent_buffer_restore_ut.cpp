@@ -160,6 +160,26 @@ Y_UNIT_TEST_SUITE(TPersistentBufferRestoreTest) {
         }, {"sequenced"});
     }
 
+    // A record written without a sequence after a rollback to an older binary reused the sectors of
+    // erased records whose descriptors stay in a live batch header. Only intact newer records
+    // supersede a legacy record.
+    Y_UNIT_TEST(LegacyRecordKeepsSectorsOfErasedSequencedRecords) {
+        CheckEveryScanOrder({
+            Candidate("erased-first", 1, 5, 10, {11}, false),
+            Candidate("erased-second", 2, 5, 10, {12}, false),
+            Candidate("live", 3, 5, 10, {13}, true),
+            Candidate("legacy", 4, 0, 11, {12}, true),
+        }, {"legacy", "live"});
+    }
+
+    // The same key written again without a sequence after an erase of its sequenced record.
+    Y_UNIT_TEST(LegacyRewriteSurvivesErasedSequencedRecord) {
+        CheckEveryScanOrder({
+            Candidate("erased", 1, 5, 10, {11}, false),
+            Candidate("legacy-rewrite", 1, 0, 20, {21}, true),
+        }, {"legacy-rewrite"});
+    }
+
     // Headers written before the sequence existed keep the first valid candidate for a key.
     Y_UNIT_TEST(LegacyHeadersKeepFirstValidCandidate) {
         CheckEveryScanOrder({
