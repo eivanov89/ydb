@@ -181,6 +181,16 @@ Y_UNIT_TEST_SUITE(TPersistentBufferRestoreTest) {
         }, {"legacy-rewrite"});
     }
 
+    // Two intact legacy copies of a key: one was dropped by an earlier restore, and a newer record wrote
+    // identical bytes into its freed data sector. The dead copy must not hide the live one.
+    Y_UNIT_TEST(DeadLegacyCopyDoesNotHideLiveLegacyCopy) {
+        CheckEveryScanOrder({
+            Candidate("dead-copy", 1, 0, 10, {11}, true),
+            Candidate("live-copy", 1, 0, 20, {21}, true),
+            Candidate("reuser", 2, 5, 12, {11}, true),
+        }, {"live-copy", "reuser"});
+    }
+
     // Headers written before the sequence existed keep the first valid candidate for a key.
     Y_UNIT_TEST(LegacyHeadersKeepFirstValidCandidate) {
         CheckEveryScanOrder({
