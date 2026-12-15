@@ -684,7 +684,7 @@ namespace NKikimr::NDDisk {
                 // New data headers must order after every data header on disk, including the ones
                 // that restore drops.
                 PersistentBufferWriteSequence = Max(PersistentBufferWriteSequence, header->RecordLsn);
-                auto* pos =headerRope.Begin().ContiguousDataMut() + sizeof(TPersistentBufferHeader);
+                auto* pos = headerRope.Begin().ContiguousDataMut() + sizeof(TPersistentBufferHeader);
                 for (ui32 batchIdx = 0; batchIdx < header->BatchSize; ++batchIdx) {
                     TPersistentBufferLsnRecordHeader* recordHeader = reinterpret_cast<TPersistentBufferLsnRecordHeader*>(pos);
                     // Records are kept aside until all chunks are read: a stale header can carry the

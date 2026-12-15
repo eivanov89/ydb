@@ -10,7 +10,7 @@ namespace NKikimr::NDDisk {
     struct TPersistentBufferRestoreCandidate {
         TPersistentBufferRecordId Id;
         // Write sequence of the data header (TPersistentBufferHeader::RecordLsn). Headers written
-        // before the sequence was introduced carry 0.
+        // without the sequence (before it was introduced, or by an older binary) carry 0.
         ui64 Sequence = 0;
         // Record.Sectors[0] is the header sector, the rest are data sectors.
         TPersistentBuffer::TRecord Record;

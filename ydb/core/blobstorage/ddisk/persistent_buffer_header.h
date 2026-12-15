@@ -25,7 +25,7 @@ namespace NKikimr::NDDisk {
         ui64 Flags;
         // Barrier and erase headers: the version of the barrier or erase record.
         // Data headers: the persistent buffer write sequence that orders them at restore
-        // (0 in headers written before it was introduced).
+        // (0 in headers written by binaries without it).
         ui64 RecordLsn;
         ui32 RecordIdx;
 

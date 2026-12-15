@@ -1,10 +1,20 @@
 #include "persistent_buffer_restore.h"
 
+#include <library/cpp/containers/absl/flat_hash_map.h>
+
 #include <algorithm>
-#include <unordered_map>
-#include <unordered_set>
 
 namespace NKikimr::NDDisk {
+
+    namespace {
+
+        // The greatest sequences of the headers that use a sector.
+        struct TSectorClaim {
+            ui64 Sequence = 0;
+            ui64 ValidSequence = 0;
+        };
+
+    } // anonymous
 
     // Restore replays the data headers as a log, newest write first. A write to a key reaches the disk only
     // while the key has no live record, and a sector is allocated to a new header only after its previous
@@ -12,8 +22,10 @@ namespace NKikimr::NDDisk {
     // or any of its sectors, whether or not the newer header's data is intact: an intact older copy is either
     // a failed attempt, an erased record, or a record whose freed sectors were reused.
     //
-    // Headers written before the sequence was introduced carry 0. Among equal sequences (batch siblings and
-    // legacy headers) only the key is checked, and the first valid candidate in scan order wins.
+    // Headers written without a sequence (before it was introduced, or by an older binary after a rollback)
+    // carry 0, so their place in the log is unknown. They keep the previous rule: they lose only to an intact
+    // candidate, with a greater sequence or earlier in scan order for the same key. Sectors are not checked
+    // among equal sequences (batch siblings and legacy headers).
     std::vector<size_t> SelectRestoredPersistentBufferRecords(const std::vector<TPersistentBufferRestoreCandidate>& candidates) {
         std::vector<size_t> order(candidates.size());
         for (size_t i = 0; i < order.size(); ++i) {
@@ -28,18 +40,35 @@ namespace NKikimr::NDDisk {
             return cx.Valid && !cy.Valid;
         });
 
+        // Dense per-chunk claims: restore of a full persistent buffer references millions of sectors.
+        absl::flat_hash_map<ui32, std::vector<TSectorClaim>> claimedSectors;
+        for (const auto& candidate : candidates) {
+            for (const auto& sector : candidate.Record.Sectors) {
+                auto& claims = claimedSectors[sector.ChunkIdx];
+                if (claims.size() <= sector.SectorIdx) {
+                    claims.resize(sector.SectorIdx + 1);
+                }
+            }
+        }
+        // Key -> whether an intact candidate claimed it.
+        absl::flat_hash_map<TPersistentBufferRecordId, bool> claimedKeys;
+        claimedKeys.reserve(candidates.size());
+
         std::vector<size_t> kept;
-        std::unordered_set<TPersistentBufferRecordId> claimedKeys;
-        // Sector location -> the greatest sequence of a header that uses it.
-        std::unordered_map<TPersistentBufferLocation, ui64> claimedSectors;
         for (const size_t i : order) {
             const auto& candidate = candidates[i];
-            bool superseded = !claimedKeys.insert(candidate.Id).second;
+            const bool legacy = candidate.Sequence == 0;
+            const auto [keyIt, inserted] = claimedKeys.try_emplace(candidate.Id, candidate.Valid);
+            bool superseded = !inserted && (keyIt->second || !legacy);
+            keyIt->second = keyIt->second || candidate.Valid;
             for (const auto& sector : candidate.Record.Sectors) {
-                const TPersistentBufferLocation location{static_cast<ui32>(sector.ChunkIdx), static_cast<ui32>(sector.SectorIdx)};
-                const auto [it, inserted] = claimedSectors.try_emplace(location, candidate.Sequence);
-                if (!inserted && it->second > candidate.Sequence) {
+                auto& claim = claimedSectors[sector.ChunkIdx][sector.SectorIdx];
+                if ((legacy ? claim.ValidSequence : claim.Sequence) > candidate.Sequence) {
                     superseded = true;
+                }
+                claim.Sequence = Max(claim.Sequence, candidate.Sequence);
+                if (candidate.Valid) {
+                    claim.ValidSequence = Max(claim.ValidSequence, candidate.Sequence);
                 }
             }
             if (!superseded && candidate.Valid) {
